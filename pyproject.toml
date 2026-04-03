@@ -25,6 +25,9 @@ dependencies = [
 # Note: bge-m3-korean (custom fine-tune) is not in the Ollama registry.
 #       Use bge-m3:latest (BAAI/bge-m3) which has strong Korean support out of the box.
 
+[project.scripts]
+remem = "remem.__main__:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 

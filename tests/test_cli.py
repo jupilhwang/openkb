@@ -9,7 +9,7 @@ class TestCliSearchRootArg:
     """Test --search-root CLI argument parsing and priority chain."""
 
     def test_search_root_flag_sets_module_attribute(self):
-        """--search-root /tmp/test sets server._cli_search_root to '/tmp/test'."""
+        """serve --search-root /tmp/test sets server._cli_search_root to '/tmp/test'."""
         from remem import __main__ as cli_mod
         from remem import server
 
@@ -18,7 +18,7 @@ class TestCliSearchRootArg:
             delattr(server, "_cli_search_root")
 
         with patch.object(server.mcp, "run"):
-            with patch("sys.argv", ["remem", "--search-root", "/tmp/test"]):
+            with patch("sys.argv", ["remem", "serve", "--search-root", "/tmp/test"]):
                 cli_mod.main()
 
         assert server._cli_search_root == "/tmp/test"
@@ -102,7 +102,7 @@ class TestCliEmbeddingModelArg:
     """Test --embedding-model CLI argument parsing and priority chain."""
 
     def test_embedding_model_flag_sets_module_attribute(self):
-        """--embedding-model nomic-embed-text sets server._cli_embedding_model."""
+        """serve --embedding-model nomic-embed-text sets server._cli_embedding_model."""
         from remem import __main__ as cli_mod
         from remem import server
 
@@ -110,7 +110,9 @@ class TestCliEmbeddingModelArg:
             delattr(server, "_cli_embedding_model")
 
         with patch.object(server.mcp, "run"):
-            with patch("sys.argv", ["remem", "--embedding-model", "nomic-embed-text"]):
+            with patch(
+                "sys.argv", ["remem", "serve", "--embedding-model", "nomic-embed-text"]
+            ):
                 cli_mod.main()
 
         assert server._cli_embedding_model == "nomic-embed-text"
