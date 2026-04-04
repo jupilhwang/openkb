@@ -5,17 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 
-from remem.cli.formatter import format_output
+from remem.cli.common import output, preview
 from remem.memory_blocks import MemoryBlockStore, _UNSET
-
-
-def _output(text: str, *, json_mode: bool, is_error: bool = False) -> None:
-    print(format_output(text, json_mode=json_mode, is_error=is_error))
 
 
 def handle_update(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if not args.label:
-        _output(
+        output(
             "Error: label is required for 'update'", json_mode=args.json, is_error=True
         )
         return 1
@@ -23,13 +19,13 @@ def handle_update(store: MemoryBlockStore, args: argparse.Namespace) -> int:
         if args.content:
             existing = store.get_block(args.label)
             if existing is None:
-                _output(
+                output(
                     f"Error: memory block not found: '{args.label}'",
                     json_mode=args.json,
                     is_error=True,
                 )
                 return 1
-            new_content = existing.content + args.content
+            new_content = existing.content + "\n" + args.content
             store.set_block(
                 label=args.label,
                 content=new_content,
@@ -54,21 +50,23 @@ def handle_update(store: MemoryBlockStore, args: argparse.Namespace) -> int:
             elif args.project:
                 kw["project"] = args.project
             store.update_block_meta(**kw)
-        _output(f"Updated: memory block '{args.label}'", json_mode=args.json)
+        output(f"Updated: memory block '{args.label}'", json_mode=args.json)
         return 0
     except ValueError as e:
-        _output(f"Error: {e}", json_mode=args.json, is_error=True)
+        output(f"Error: {e}", json_mode=args.json, is_error=True)
         return 1
 
 
 def handle_replace(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if not args.label:
-        _output(
-            "Error: label is required for 'replace'", json_mode=args.json, is_error=True
+        output(
+            "Error: label is required for 'replace'",
+            json_mode=args.json,
+            is_error=True,
         )
         return 1
     if not args.old_str or not args.new_str:
-        _output(
+        output(
             "Error: old-str and new-str are required for 'replace'",
             json_mode=args.json,
             is_error=True,
@@ -76,10 +74,10 @@ def handle_replace(store: MemoryBlockStore, args: argparse.Namespace) -> int:
         return 1
     try:
         block = store.replace_in_block(args.label, args.old_str, args.new_str)
-        _output(f"Updated: memory block '{block.label}'", json_mode=args.json)
+        output(f"Updated: memory block '{block.label}'", json_mode=args.json)
         return 0
     except ValueError as e:
-        _output(f"Error: {e}", json_mode=args.json, is_error=True)
+        output(f"Error: {e}", json_mode=args.json, is_error=True)
         return 1
 
 
@@ -87,7 +85,7 @@ def handle_recall(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     trigger = args.trigger or args.query
     valid_triggers = {"session_start", "before_task", "before_delegate", "on_failure"}
     if not trigger or trigger not in valid_triggers:
-        _output(
+        output(
             f"Error: invalid trigger. Use: {', '.join(sorted(valid_triggers))}",
             json_mode=args.json,
             is_error=True,
@@ -99,17 +97,18 @@ def handle_recall(store: MemoryBlockStore, args: argparse.Namespace) -> int:
         if blocks:
             lines.append(f"\n## {section} ({len(blocks)})")
             for b in blocks[:5]:
-                preview = b.content[:100] + "..." if len(b.content) > 100 else b.content
-                lines.append(f"- {b.label} (imp={b.importance:.2f}): {preview}")
+                lines.append(
+                    f"- {b.label} (imp={b.importance:.2f}): {preview(b.content)}"
+                )
     if all(len(blocks) == 0 for blocks in result.values()):
         lines.append("No memory blocks found for this trigger.")
-    _output("\n".join(lines), json_mode=args.json)
+    output("\n".join(lines), json_mode=args.json)
     return 0
 
 
 def handle_handoff(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if not args.label or not args.content:
-        _output(
+        output(
             "Error: label and content required for 'handoff'",
             json_mode=args.json,
             is_error=True,
@@ -122,26 +121,26 @@ def handle_handoff(store: MemoryBlockStore, args: argparse.Namespace) -> int:
             args.label,
             args.content,
             scope="global",
-            project=args.project if args.project else _UNSET,
+            project=args.project if args.project is not None else _UNSET,
             tags=tags,
-            importance=args.importance or 0.6,
+            importance=args.importance if args.importance is not None else 0.6,
             related_to=related_to,
             memory_type="handoff",
             durability="transient",
         )
-        _output(
+        output(
             f"Handoff saved: '{block.label}' ({len(block.content)} chars)",
             json_mode=args.json,
         )
         return 0
     except ValueError as e:
-        _output(f"Error: {e}", json_mode=args.json, is_error=True)
+        output(f"Error: {e}", json_mode=args.json, is_error=True)
         return 1
 
 
 def handle_distill(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if not args.label or not args.content:
-        _output(
+        output(
             "Error: label and content required for 'distill'",
             json_mode=args.json,
             is_error=True,
@@ -154,39 +153,41 @@ def handle_distill(store: MemoryBlockStore, args: argparse.Namespace) -> int:
             args.label,
             args.content,
             scope="global",
-            project=args.project if args.project else _UNSET,
+            project=args.project if args.project is not None else _UNSET,
             tags=tags,
-            importance=args.importance or 0.7,
+            importance=args.importance if args.importance is not None else 0.7,
             related_to=related_to,
             memory_type="analysis",
             durability="candidate",
         )
-        _output(
+        output(
             f"Distilled: '{block.label}' ({len(block.content)} chars)",
             json_mode=args.json,
         )
         return 0
     except ValueError as e:
-        _output(f"Error: {e}", json_mode=args.json, is_error=True)
+        output(f"Error: {e}", json_mode=args.json, is_error=True)
         return 1
 
 
 def handle_promote(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if not args.label:
-        _output(
-            "Error: label is required for 'promote'", json_mode=args.json, is_error=True
+        output(
+            "Error: label is required for 'promote'",
+            json_mode=args.json,
+            is_error=True,
         )
         return 1
     durability = args.durability or "durable"
     try:
         block = store.promote_block(args.label, durability)
-        _output(
+        output(
             f"Promoted: '{block.label}' → durability={block.durability}",
             json_mode=args.json,
         )
         return 0
     except ValueError as e:
-        _output(f"Error: {e}", json_mode=args.json, is_error=True)
+        output(f"Error: {e}", json_mode=args.json, is_error=True)
         return 1
 
 
@@ -200,35 +201,37 @@ def handle_consolidate(store: MemoryBlockStore, args: argparse.Namespace) -> int
         f"Merged: {stats.get('merge_count', 0)} blocks",
         f"Purged: {stats['purged_count']} blocks",
     ]
-    _output("\n".join(lines), json_mode=args.json)
+    output("\n".join(lines), json_mode=args.json)
     return 0
 
 
 def handle_related(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if not args.label:
-        _output(
-            "Error: label is required for 'related'", json_mode=args.json, is_error=True
+        output(
+            "Error: label is required for 'related'",
+            json_mode=args.json,
+            is_error=True,
         )
         return 1
     try:
         related = store.get_related(args.label)
     except ValueError as e:
-        _output(f"Error: {e}", json_mode=args.json, is_error=True)
+        output(f"Error: {e}", json_mode=args.json, is_error=True)
         return 1
     if not related:
-        _output(f"No related blocks for '{args.label}'", json_mode=args.json)
+        output(f"No related blocks for '{args.label}'", json_mode=args.json)
         return 0
     lines = [f"Related to '{args.label}' ({len(related)} connections):"]
     for r in related:
         direction = "→" if r["direction"] == "outgoing" else "←"
         lines.append(f"  {direction} {r['label']} ({r['relation']})")
-    _output("\n".join(lines), json_mode=args.json)
+    output("\n".join(lines), json_mode=args.json)
     return 0
 
 
 def handle_unarchive(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if not args.label:
-        _output(
+        output(
             "Error: label is required for 'unarchive'",
             json_mode=args.json,
             is_error=True,
@@ -238,17 +241,17 @@ def handle_unarchive(store: MemoryBlockStore, args: argparse.Namespace) -> int:
     if block is None:
         existing = store.get_block(args.label)
         if existing is None:
-            _output(
+            output(
                 f"Error: memory block not found: '{args.label}'",
                 json_mode=args.json,
                 is_error=True,
             )
         else:
-            _output(
+            output(
                 f"Block '{args.label}' is not archived",
                 json_mode=args.json,
                 is_error=True,
             )
         return 1
-    _output(f"Unarchived: memory block '{block.label}'", json_mode=args.json)
+    output(f"Unarchived: memory block '{block.label}'", json_mode=args.json)
     return 0

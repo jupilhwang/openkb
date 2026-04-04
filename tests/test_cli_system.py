@@ -53,9 +53,9 @@ class TestSystemCheckOnboarding:
         assert "not found" in out.lower() or "no" in out.lower()
 
     def test_check_onboarding_with_project_overview(self, tmp_cache, capsys):
-        from remem.cli.memory_cmd import _init_memory_store
+        from remem.cli.common import init_memory_store
 
-        store = _init_memory_store()
+        store = init_memory_store()
         store.set_block("project-overview", "This is a project")
         store.close()
 

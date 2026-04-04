@@ -187,12 +187,12 @@ class TestMemoryUpdate:
     def test_update_appends_content(self, tmp_cache, capsys):
         run_memory(_ns(action="set", label="upd", content="first"))
         capsys.readouterr()
-        rc = run_memory(_ns(action="update", label="upd", content=" second"))
+        rc = run_memory(_ns(action="update", label="upd", content="second"))
         assert rc == 0
         capsys.readouterr()
         run_memory(_ns(action="get", label="upd"))
         out = capsys.readouterr().out
-        assert "first second" in out
+        assert "first\nsecond" in out
 
 
 class TestMemoryReplace:

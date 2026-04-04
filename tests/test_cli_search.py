@@ -29,6 +29,7 @@ def _ns(**kwargs) -> argparse.Namespace:
         "decay_aware": False,
         "max_age_days": None,
         "path_excludes": None,
+        "include_event_logs": False,
         "json": False,
     }
     defaults.update(kwargs)
@@ -44,9 +45,9 @@ class TestSearchMemoryCollection:
 
     def test_memory_search_finds_matching_block(self, tmp_cache, capsys):
         # Seed a block via direct store
-        from remem.cli.memory_cmd import _init_memory_store
+        from remem.cli.common import init_memory_store
 
-        store = _init_memory_store()
+        store = init_memory_store()
         store.set_block("search_target", "python testing rocks")
         store.close()
 
