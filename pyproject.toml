@@ -18,9 +18,9 @@ dependencies = [
 #   Fallback    : nomic-embed-text   (768-dim, English-focused, 274 MB)
 #                 ollama pull nomic-embed-text
 #
-# Override at runtime:
-#   EMBEDDING_MODEL=bge-m3:latest uv run python -m remem.server
-#   EMBEDDING_MODEL=nomic-embed-text uv run python -m remem.server
+# Override at runtime (from repo root):
+#   EMBEDDING_MODEL=bge-m3:latest uv run --directory src/remem python -m remem.server
+#   EMBEDDING_MODEL=nomic-embed-text uv run --directory src/remem python -m remem.server
 #
 # Note: bge-m3-korean (custom fine-tune) is not in the Ollama registry.
 #       Use bge-m3:latest (BAAI/bge-m3) which has strong Korean support out of the box.
