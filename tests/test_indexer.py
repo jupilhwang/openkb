@@ -1,5 +1,6 @@
 # tests/test_indexer.py
 import os
+import time
 import pytest
 from pathlib import Path
 from remem.indexer import FileIndexer
@@ -384,3 +385,85 @@ class TestJsonIndexing:
         docs = await indexer.index()
         # Should still index something (fallback to text) or skip gracefully
         # No crash is the key requirement
+
+
+@pytest.mark.asyncio
+async def test_json_update_preserves_json_derived_lifecycle(tmp_path):
+    """Updating JSON should keep derived __json docs and drop stale ones."""
+    import json
+
+    json_path = tmp_path / "config.json"
+    json_path.write_text(json.dumps({"service": {"name": "alpha", "port": 8080}}))
+
+    indexer = FileIndexer(str(tmp_path))
+    await indexer.index()
+    before = [d for d in indexer.get_documents() if d.path == str(json_path)]
+    before_ids = {d.id for d in before}
+    assert before_ids
+    assert all("__json_" in did for did in before_ids)
+
+    json_path.write_text(json.dumps({"service": {"name": "beta"}}))
+    await indexer.update_file(str(json_path))
+
+    after = [d for d in indexer.get_documents() if d.path == str(json_path)]
+    after_ids = {d.id for d in after}
+
+    assert after_ids
+    assert all("__json_" in did for did in after_ids)
+    # Ensure stale payload from previous expansion is gone.
+    assert all("alpha" not in d.content for d in after)
+
+
+@pytest.mark.asyncio
+async def test_remove_file_removes_json_derived_documents(tmp_path):
+    """Removing a JSON file should remove all derived __json documents."""
+    import json
+
+    json_path = tmp_path / "data.json"
+    json_path.write_text(json.dumps({"items": [{"id": 1, "name": "a"}]}))
+
+    indexer = FileIndexer(str(tmp_path))
+    await indexer.index()
+    assert any(d.path == str(json_path) for d in indexer.get_documents())
+
+    await indexer.remove_file(str(json_path))
+
+    remaining = [d for d in indexer.get_documents() if d.path == str(json_path)]
+    assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_indexed_document_exposes_freshness_metadata_fields(tmp_path):
+    """Indexed docs should carry indexed_at + freshness metadata signals."""
+    md_path = tmp_path / "fresh.md"
+    md_path.write_text("# Fresh\n\nhello")
+
+    indexer = FileIndexer(str(tmp_path))
+    docs = await indexer.index()
+    doc = next(d for d in docs if d.path == str(md_path))
+
+    assert doc.indexed_at > 0
+    assert doc.modified_at > 0
+    assert doc.freshness_bucket in {"fresh", "recent", "aging", "stale"}
+    assert doc.retention_signal in {"active", "review", "archive-candidate"}
+
+
+def test_freshness_signal_derivation_handles_recent_and_stale_documents():
+    """Freshness derivation should classify both recent and stale timestamps."""
+    from remem.indexer import derive_freshness_signals
+
+    now = int(time.time())
+
+    recent_bucket, recent_signal = derive_freshness_signals(
+        modified_at=now - 60,
+        indexed_at=now,
+    )
+    assert recent_bucket in {"fresh", "recent"}
+    assert recent_signal == "active"
+
+    stale_bucket, stale_signal = derive_freshness_signals(
+        modified_at=now - (120 * 24 * 60 * 60),
+        indexed_at=now,
+    )
+    assert stale_bucket == "stale"
+    assert stale_signal == "archive-candidate"

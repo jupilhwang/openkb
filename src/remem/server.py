@@ -15,7 +15,7 @@ from .vector_store import VectorStore
 from .fts5 import FTS5Search
 from .fuzzy import FuzzyCorrector
 from .hybrid import HybridSearch
-from .indexer import FileIndexer
+from .indexer import FileIndexer, derive_freshness_signals
 from .memory_blocks import MemoryBlockStore
 from .onboarding import (
     scan_project_structure,
@@ -214,6 +214,9 @@ def _seed_default_blocks(store) -> None:
 
 async def _background_index(state: AppState) -> None:
     """Background task: incremental FTS5 indexing + BM25 build + start watchers."""
+    if state.indexer is None or state.hybrid is None:
+        logger.info("Background indexing skipped: indexer/hybrid not initialized")
+        return
     loop = asyncio.get_running_loop()
     docs = state.indexer.get_documents()
 
@@ -242,17 +245,8 @@ async def _background_index(state: AppState) -> None:
             state.hybrid.set_fuzzy(fuzzy)
             logger.info("Fuzzy corrector ready (%d terms)", len(fuzzy._vocab))
 
-            search_root = state.search_root
-            memory_path = os.path.join(search_root, "docs", "memory")
-            watcher1 = start_watcher(
-                search_root, state.indexer, loop, hybrid_search=state.hybrid
-            )
-            state.watchers.append(watcher1)
-            if os.path.isdir(memory_path):
-                watcher2 = start_watcher(
-                    memory_path, state.indexer, loop, hybrid_search=state.hybrid
-                )
-                state.watchers.append(watcher2)
+            state.documents = {d.id: d for d in docs}
+            _restart_watchers(state, loop)
 
             state.indexing_complete = True
             logger.info("Background indexing complete")
@@ -272,9 +266,43 @@ async def _try_reindex(state: AppState, loop) -> None:
     async with _index_lock:
         state.bm25 = bm25
         state.hybrid.set_bm25(bm25)
+        state.hybrid.set_documents(docs)
+        state.hybrid.set_fuzzy(FuzzyCorrector.from_documents(docs))
+        state.documents = {d.id: d for d in docs}
+        _restart_watchers(state, loop)
         state.bm25_ready = True
         state.indexing_complete = True
     logger.info("Fallback full re-index complete")
+
+
+def _restart_watchers(state: AppState, loop: asyncio.AbstractEventLoop) -> None:
+    """Replace active watchers with fresh ones for current roots."""
+    for watcher in state.watchers:
+        with contextlib.suppress(Exception):
+            watcher.close()
+    state.watchers.clear()
+
+    search_root = state.search_root
+    if not search_root or state.indexer is None or state.hybrid is None:
+        return
+
+    watcher = start_watcher(
+        search_root,
+        state.indexer,
+        loop,
+        hybrid_search=state.hybrid,
+    )
+    state.watchers.append(watcher)
+
+    memory_path = os.path.join(search_root, "docs", "memory")
+    if os.path.isdir(memory_path):
+        memory_watcher = start_watcher(
+            memory_path,
+            state.indexer,
+            loop,
+            hybrid_search=state.hybrid,
+        )
+        state.watchers.append(memory_watcher)
 
 
 def _init_document_search(
@@ -716,6 +744,16 @@ def _format_results(results: list[SearchResult], documents: dict[str, Document])
     return "\n\n".join(lines)
 
 
+def _sync_state_documents_from_indexer() -> None:
+    """Best-effort sync of state.documents from the live indexer cache."""
+    if _state.indexer is None:
+        return
+    docs = _state.indexer.get_documents()
+    if not isinstance(docs, list):
+        return
+    _state.documents = {d.id: d for d in docs}
+
+
 def _format_hybrid_results(
     results: list[HybridResult], documents: dict[str, Document]
 ) -> str:
@@ -744,6 +782,40 @@ def _format_hybrid_results(
     return "\n\n".join(lines)
 
 
+def _document_signals(doc: Document | None) -> tuple[str, str]:
+    if doc is None:
+        return "recent", "review"
+    bucket = doc.freshness_bucket
+    retention = doc.retention_signal
+    if bucket and retention:
+        return bucket, retention
+    return derive_freshness_signals(doc.modified_at, doc.indexed_at or None)
+
+
+def _format_hybrid_summary_results(
+    results: list[HybridResult], documents: dict[str, Document]
+) -> str:
+    """Summary-first formatter for default documents search output."""
+    if not results:
+        return "No results found."
+    lines: list[str] = []
+    for i, r in enumerate(results, 1):
+        doc = documents.get(r.id)
+        snippet = r.snippet or (doc.content if doc else "")
+        path = doc.path if doc else ""
+        freshness_bucket, retention_signal = _document_signals(doc)
+        lines.append(
+            f"### Result {i} (score: {r.score:.4f})\n"
+            f"**Path**: {path}\n"
+            f"**Doc ID**: {r.id}\n"
+            f"**Freshness**: {freshness_bucket}\n"
+            f"**Retention**: {retention_signal}\n"
+            f"**Snippet**: {_preview(snippet)}\n"
+            f'**Raw**: `search(doc_id="{r.id}")`'
+        )
+    return "\n\n".join(lines)
+
+
 @mcp.tool()
 async def search(
     query: str = "",
@@ -766,6 +838,7 @@ async def search(
     - collection: 'documents' (default), 'memory', or 'all'
     - mode: 'hybrid' (default), 'bm25', or 'semantic' (only for documents collection)
     """
+    _sync_state_documents_from_indexer()
     if doc_id is not None:
         doc = _state.documents.get(doc_id)
         if doc is None:
@@ -824,6 +897,7 @@ def _filter_results_by_path(
 
 
 async def _search_documents(*, query, mode, limit, path_excludes=None, **kwargs) -> str:
+    _sync_state_documents_from_indexer()
     effective_excludes = (
         path_excludes if path_excludes is not None else SEARCH_EXCLUDED_PATH_PATTERNS
     )
@@ -848,7 +922,7 @@ async def _search_documents(*, query, mode, limit, path_excludes=None, **kwargs)
             return _status("❌", "Error", "index not ready")
         results = await _state.hybrid.search(query, limit)
         results = _filter_results_by_path(results, _state.documents, effective_excludes)
-        output = _format_hybrid_results(results, _state.documents)
+        output = _format_hybrid_summary_results(results, _state.documents)
         if not _state.bm25_ready:
             output = (
                 _status("ℹ️", "BM25 still building", "using FTS5+semantic only")
@@ -1007,14 +1081,20 @@ async def _update_search_engines(
     path: str,
 ) -> int:
     """Index new docs into BM25 and hybrid search, start a watcher. Returns total doc count."""
+    del new_docs  # Reconcile from full index snapshot for correctness.
+
+    previous_ids = set(state.documents.keys())
     all_docs = indexer.get_documents()
+    current_ids = {d.id for d in all_docs}
     state.documents = {d.id: d for d in all_docs}
     bm25 = BM25Search(all_docs)
     state.bm25 = bm25
     hybrid.set_bm25(bm25)
     hybrid.set_documents(all_docs)
     hybrid.set_fuzzy(FuzzyCorrector.from_documents(all_docs))
-    for doc in new_docs:
+    for deleted_id in previous_ids - current_ids:
+        hybrid.remove_document(deleted_id)
+    for doc in all_docs:
         await hybrid.add_document_async(doc)
 
     loop = asyncio.get_running_loop()
@@ -1046,6 +1126,13 @@ def _create_docs_index_block(
         limit=10000,
     )
     return label
+
+
+def _remove_docs_index_block(store: MemoryBlockStore, project: str | None) -> None:
+    """Delete derived docs-index block when source markdown set is empty."""
+    label = f"{project}-docs-index" if project else "docs-index"
+    with contextlib.suppress(ValueError):
+        store.delete_block(label)
 
 
 def _format_index_result(
@@ -1826,6 +1913,8 @@ async def _system_index(*, path, project) -> str:
                 project,
                 summaries,
             )
+        else:
+            _remove_docs_index_block(_memory_store, project)
         return _format_index_result(path, indexed_total, summaries, label)
 
 

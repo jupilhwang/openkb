@@ -104,6 +104,9 @@ class Document:
     content: str
     path: str = ""
     modified_at: int = 0
+    indexed_at: int = 0
+    freshness_bucket: str = ""
+    retention_signal: str = ""
     parent_id: str = ""  # empty means this IS the parent/root document
     content_type: str = ""  # "code", "prose", or ""
 

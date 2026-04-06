@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import time
 from pathlib import Path
 
 from .chunker import chunk_text, chunk_json
@@ -42,6 +43,41 @@ _PROSE_EXTENSIONS = frozenset(
     }
 )
 
+_DAY_SECONDS = 24 * 60 * 60
+
+
+def derive_freshness_signals(
+    modified_at: int,
+    indexed_at: int | None = None,
+) -> tuple[str, str]:
+    """Return (freshness_bucket, retention_signal) from document age.
+
+    Buckets are coarse and display-oriented by design.
+    """
+    now = indexed_at or int(time.time())
+    if modified_at <= 0:
+        return "recent", "review"
+    age_seconds = max(now - modified_at, 0)
+    age_days = age_seconds / _DAY_SECONDS
+    if age_days <= 1:
+        return "fresh", "active"
+    if age_days <= 7:
+        return "recent", "active"
+    if age_days <= 30:
+        return "aging", "review"
+    return "stale", "archive-candidate"
+
+
+def _is_path_within_directory(path: str, directory: Path) -> bool:
+    if not path:
+        return False
+    try:
+        path_real = os.path.realpath(path)
+        dir_real = os.path.realpath(str(directory))
+        return os.path.commonpath([path_real, dir_real]) == dir_real
+    except ValueError:
+        return False
+
 
 def _get_content_type(ext: str) -> str:
     """Determine content_type based on file extension."""
@@ -77,12 +113,12 @@ class FileIndexer:
         if self._cache is None:
             self._cache = []
         existing_ids = {d.id for d in self._cache}
-        new_docs: list[Document] = []
-        for doc in self.walk_dir(dir_path):
-            if doc.id not in existing_ids:
-                self._cache.append(doc)
-                new_docs.append(doc)
-        return new_docs
+        self._cache = [
+            d for d in self._cache if not _is_path_within_directory(d.path, dir_path)
+        ]
+        scanned_docs = self.walk_dir(dir_path)
+        self._cache.extend(scanned_docs)
+        return [doc for doc in scanned_docs if doc.id not in existing_ids]
 
     async def reindex(self) -> list[Document]:
         self._cache = None
@@ -94,26 +130,36 @@ class FileIndexer:
             return
         if self._cache is None:
             await self.index()
+        self._remove_docs_for_path(file_path)
+        if not p.exists():
+            return
         doc_id = self._generate_id(file_path)
         try:
-            content = p.read_text(encoding="utf-8")
             mtime = int(os.path.getmtime(p))
+        except OSError:
+            return
+
+        if p.suffix == ".json":
+            self._cache.extend(self._make_json_docs(str(p), doc_id, mtime))
+            return
+
+        try:
+            content = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return
-        # Remove old parent + old chunks
-        self._cache = [
-            d for d in self._cache if d.id != doc_id and d.parent_id != doc_id
-        ]
-        parent = Document(id=doc_id, content=content, path=file_path, modified_at=mtime)
+
+        parent = self._build_document(
+            doc_id=doc_id,
+            content=content,
+            path=file_path,
+            modified_at=mtime,
+            content_type=_get_content_type(p.suffix),
+        )
         self._cache.append(parent)
         self._cache.extend(self._make_chunks(parent))
 
     async def remove_file(self, file_path: str) -> None:
-        doc_id = self._generate_id(file_path)
-        if self._cache is not None:
-            self._cache = [
-                d for d in self._cache if d.id != doc_id and d.parent_id != doc_id
-            ]
+        self._remove_docs_for_path(file_path)
 
     def get_documents(self) -> list[Document]:
         return self._cache or []
@@ -124,6 +170,39 @@ class FileIndexer:
         except ValueError:
             rel = file_path
         return base64.urlsafe_b64encode(rel.encode()).decode().rstrip("=")
+
+    def _remove_docs_for_path(self, file_path: str) -> None:
+        if self._cache is None:
+            return
+        target = os.path.realpath(file_path)
+        self._cache = [d for d in self._cache if os.path.realpath(d.path) != target]
+
+    def _build_document(
+        self,
+        *,
+        doc_id: str,
+        content: str,
+        path: str,
+        modified_at: int,
+        parent_id: str = "",
+        content_type: str = "",
+    ) -> Document:
+        indexed_at = int(time.time())
+        freshness_bucket, retention_signal = derive_freshness_signals(
+            modified_at=modified_at,
+            indexed_at=indexed_at,
+        )
+        return Document(
+            id=doc_id,
+            content=content,
+            path=path,
+            modified_at=modified_at,
+            indexed_at=indexed_at,
+            freshness_bucket=freshness_bucket,
+            retention_signal=retention_signal,
+            parent_id=parent_id,
+            content_type=content_type,
+        )
 
     def _make_chunks(self, parent: Document) -> list[Document]:
         """Create chunk documents from a parent if content exceeds max_chunk_chars."""
@@ -136,6 +215,9 @@ class FileIndexer:
                 content=c.text,
                 path=parent.path,
                 modified_at=parent.modified_at,
+                indexed_at=parent.indexed_at,
+                freshness_bucket=parent.freshness_bucket,
+                retention_signal=parent.retention_signal,
                 parent_id=parent.id,
                 content_type=parent.content_type,
             )
@@ -149,14 +231,22 @@ class FileIndexer:
         try:
             content = Path(file_path).read_text(encoding="utf-8")
             data = json.loads(content)
-        except (json.JSONDecodeError, UnicodeDecodeError, PermissionError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, PermissionError):
             return []
         if not isinstance(data, dict):
             return []
         docs = chunk_json(data, file_path)
+        indexed_at = int(time.time())
+        freshness_bucket, retention_signal = derive_freshness_signals(
+            modified_at=mtime,
+            indexed_at=indexed_at,
+        )
         for i, doc in enumerate(docs):
             doc.id = f"{doc_id}__json_{i}"
             doc.modified_at = mtime
+            doc.indexed_at = indexed_at
+            doc.freshness_bucket = freshness_bucket
+            doc.retention_signal = retention_signal
             doc.content_type = "code"
         return docs
 
@@ -222,8 +312,8 @@ class FileIndexer:
                                 continue
 
                         content = fpath.read_text(encoding="utf-8")
-                        parent = Document(
-                            id=doc_id,
+                        parent = self._build_document(
+                            doc_id=doc_id,
                             content=content,
                             path=str(fpath),
                             modified_at=mtime,

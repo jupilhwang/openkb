@@ -30,6 +30,18 @@ class _Handler(FileSystemEventHandler):
         self._loop = loop
         self._hybrid = hybrid_search
 
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        return os.path.normcase(os.path.realpath(path))
+
+    def _docs_for_path(self, path: str):
+        target = self._normalize_path(path)
+        return [
+            d
+            for d in self._indexer.get_documents()
+            if d.path and self._normalize_path(d.path) == target
+        ]
+
     def _should_index(self, path: str) -> bool:
         p = Path(path)
         if p.suffix not in INDEXED_EXTENSIONS:
@@ -43,31 +55,32 @@ class _Handler(FileSystemEventHandler):
             return
         if self._loop and self._loop.is_running():
             if os.path.exists(path):
-                asyncio.run_coroutine_threadsafe(
-                    self._update_all(path), self._loop
-                )
+                asyncio.run_coroutine_threadsafe(self._update_all(path), self._loop)
             else:
-                asyncio.run_coroutine_threadsafe(
-                    self._remove_all(path), self._loop
-                )
+                asyncio.run_coroutine_threadsafe(self._remove_all(path), self._loop)
 
     async def _update_all(self, path: str) -> None:
         """Update indexer AND search indices for a changed file."""
+        before_ids = {d.id for d in self._docs_for_path(path)}
         await self._indexer.update_file(path)
         if self._hybrid:
-            # Find the updated document from the indexer cache
-            doc_id = self._indexer._generate_id(path)
             docs = self._indexer.get_documents()
-            doc = next((d for d in docs if d.id == doc_id), None)
-            if doc:
+            after_docs = self._docs_for_path(path)
+            after_ids = {d.id for d in after_docs}
+            for removed_id in before_ids - after_ids:
+                self._hybrid.remove_document(removed_id)
+            for doc in after_docs:
                 await self._hybrid.add_document_async(doc)
+            self._hybrid.set_documents(docs)
 
     async def _remove_all(self, path: str) -> None:
         """Remove from indexer AND search indices for a deleted file."""
-        doc_id = self._indexer._generate_id(path)
+        removed_ids = [d.id for d in self._docs_for_path(path)]
         await self._indexer.remove_file(path)
         if self._hybrid:
-            self._hybrid.remove_document(doc_id)
+            for doc_id in removed_ids:
+                self._hybrid.remove_document(doc_id)
+            self._hybrid.set_documents(self._indexer.get_documents())
 
     def on_modified(self, event):
         if not event.is_directory:
@@ -80,7 +93,6 @@ class _Handler(FileSystemEventHandler):
     def on_deleted(self, event):
         if not event.is_directory:
             if self._loop and self._loop.is_running():
-                doc_id = self._indexer._generate_id(event.src_path)
                 asyncio.run_coroutine_threadsafe(
                     self._remove_all(event.src_path), self._loop
                 )

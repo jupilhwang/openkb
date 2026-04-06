@@ -3553,3 +3553,264 @@ class TestApplyDecayScoringUsesLastAccessed:
             finally:
                 srv._memory_store = old_store
                 srv._state.memory_hybrid = old_hybrid
+
+
+class TestDocumentIndexFreshnessAndSummaryDefault:
+    @pytest.mark.asyncio
+    async def test_system_index_refreshes_existing_docs_index_block_without_stale_duplicates(
+        self, tmp_path
+    ):
+        """Re-indexing with no markdown files should remove stale docs-index block."""
+        import tempfile
+        import remem.server as srv
+        from remem.indexer import FileIndexer
+
+        docs_dir = tmp_path / "docs"
+        docs_dir.mkdir()
+        md = docs_dir / "README.md"
+        md.write_text("# First\n\nalpha")
+
+        old_hybrid = srv._state.hybrid
+        old_indexing = srv._state.indexing_complete
+        old_store = srv._memory_store
+        old_root = srv._state.search_root
+        old_indexer = srv._state.indexer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = MemoryBlockStore(db_path=os.path.join(tmpdir, "memory.sqlite"))
+            srv._memory_store = store
+            srv._state.hybrid = MagicMock()
+            srv._state.indexing_complete = True
+            srv._state.search_root = str(tmp_path)
+            srv._state.indexer = FileIndexer(str(tmp_path))
+            await srv._state.indexer.index()
+
+            try:
+                with patch.object(
+                    srv, "_update_search_engines", new=AsyncMock(return_value=1)
+                ):
+                    await srv.system(action="index", path=str(docs_dir), project="proj")
+                    assert store.get_block("proj-docs-index") is not None
+
+                    md.unlink()
+                    await srv.system(action="index", path=str(docs_dir), project="proj")
+
+                    assert store.get_block("proj-docs-index") is None
+                    assert not [
+                        b
+                        for b in store.list_blocks(scope="all")
+                        if b.label.endswith("docs-index")
+                    ]
+            finally:
+                srv._state.hybrid = old_hybrid
+                srv._state.indexing_complete = old_indexing
+                srv._memory_store = old_store
+                srv._state.search_root = old_root
+                srv._state.indexer = old_indexer
+
+    @pytest.mark.asyncio
+    async def test_try_reindex_restores_ready_flags_and_watcher_behavior_after_incremental_failure(
+        self, tmp_path
+    ):
+        """Fallback reindex should restore search state and restart watchers."""
+        import asyncio
+        import remem.server as srv
+
+        docs = [
+            Document(
+                id="doc-1",
+                content="python fallback",
+                path=str(tmp_path / "doc.md"),
+                modified_at=123,
+            )
+        ]
+
+        state = srv.AppState()
+        state.indexer = MagicMock()
+        state.indexer.get_documents.return_value = docs
+        state.hybrid = MagicMock()
+        state.search_root = str(tmp_path)
+        state.bm25_ready = False
+        state.indexing_complete = False
+
+        loop = asyncio.get_running_loop()
+
+        with patch.object(
+            srv,
+            "start_watcher",
+            side_effect=lambda *args, **kwargs: MagicMock(
+                close=MagicMock(), root_path=args[0]
+            ),
+        ) as mock_start_watcher:
+            await srv._try_reindex(state, loop)
+
+        assert state.bm25_ready is True
+        assert state.indexing_complete is True
+        assert state.documents == {"doc-1": docs[0]}
+        state.hybrid.set_documents.assert_called_once_with(docs)
+        state.hybrid.set_fuzzy.assert_called_once()
+        assert mock_start_watcher.call_count >= 1
+        assert state.watchers
+
+    @pytest.mark.asyncio
+    async def test_search_summary_includes_freshness_and_retention_signals(self):
+        """Default document search should include freshness and retention metadata."""
+        import time
+        import remem.server as srv
+
+        old_state = srv._state
+        srv._state = srv.AppState()
+
+        now = int(time.time())
+        doc = Document(
+            id="doc_freshness",
+            content="Python guide content",
+            path="/project/docs/python.md",
+            modified_at=now - 3600,
+            indexed_at=now,
+            freshness_bucket="fresh",
+            retention_signal="active",
+        )
+        srv._state.documents = {doc.id: doc}
+        srv._state.bm25_ready = True
+
+        mock_hybrid = MagicMock()
+        mock_hybrid.search = AsyncMock(
+            return_value=[
+                HybridResult(
+                    id=doc.id,
+                    score=0.91,
+                    bm25_score=0.5,
+                    fts5_score=0.3,
+                    semantic_score=0.7,
+                    snippet="Python guide",
+                )
+            ]
+        )
+        srv._state.hybrid = mock_hybrid
+
+        try:
+            result = await srv.search(query="python", collection="documents")
+            assert "Freshness" in result
+            assert "Retention" in result
+        finally:
+            srv._state = old_state
+
+    @pytest.mark.asyncio
+    async def test_search_documents_defaults_to_summary_first_output(self):
+        """Default document search should use concise summary cards, not verbose score dumps."""
+        import remem.server as srv
+
+        old_state = srv._state
+        srv._state = srv.AppState()
+
+        doc = Document(
+            id="doc_summary", content="Python summary body", path="/tmp/s.md"
+        )
+        srv._state.documents = {doc.id: doc}
+        srv._state.bm25_ready = True
+
+        mock_hybrid = MagicMock()
+        mock_hybrid.search = AsyncMock(
+            return_value=[
+                HybridResult(
+                    id=doc.id,
+                    score=0.84,
+                    bm25_score=0.5,
+                    fts5_score=0.3,
+                    semantic_score=0.7,
+                    snippet="Python summary",
+                )
+            ]
+        )
+        srv._state.hybrid = mock_hybrid
+
+        try:
+            result = await srv.search(query="python", collection="documents")
+            assert "**Scores**:" not in result
+            assert "Doc ID" in result
+            assert "search(doc_id=" in result
+        finally:
+            srv._state = old_state
+
+    @pytest.mark.asyncio
+    async def test_search_all_uses_summary_first_documents_section(self):
+        """search(collection='all') should format document section with summary-first cards."""
+        import remem.server as srv
+
+        old_state = srv._state
+        srv._state = srv.AppState()
+
+        doc = Document(
+            id="doc_all", content="Python all-collection content", path="/tmp/a.md"
+        )
+        srv._state.documents = {doc.id: doc}
+        srv._state.bm25_ready = True
+        srv._state.memory_hybrid = None
+
+        mock_hybrid = MagicMock()
+        mock_hybrid.search = AsyncMock(
+            return_value=[
+                HybridResult(
+                    id=doc.id,
+                    score=0.77,
+                    bm25_score=0.4,
+                    fts5_score=0.2,
+                    semantic_score=0.6,
+                    snippet="Python all",
+                )
+            ]
+        )
+        srv._state.hybrid = mock_hybrid
+
+        try:
+            result = await srv.search(query="python", collection="all")
+            assert "## Documents" in result
+            assert "Freshness" in result
+            assert "**Scores**:" not in result
+        finally:
+            srv._state = old_state
+
+    @pytest.mark.asyncio
+    async def test_raw_document_retrieval_requires_explicit_path_doc_id_or_raw_flag(
+        self,
+    ):
+        """Full raw body should require explicit doc_id retrieval path."""
+        import remem.server as srv
+
+        old_state = srv._state
+        srv._state = srv.AppState()
+
+        raw_token = "RAW_TOKEN_AT_END"
+        doc = Document(
+            id="doc_raw",
+            content=("intro " * 80) + raw_token,
+            path="/tmp/raw.md",
+        )
+        srv._state.documents = {doc.id: doc}
+        srv._state.bm25_ready = True
+
+        mock_hybrid = MagicMock()
+        mock_hybrid.search = AsyncMock(
+            return_value=[
+                HybridResult(
+                    id=doc.id,
+                    score=0.9,
+                    bm25_score=0.5,
+                    fts5_score=0.3,
+                    semantic_score=0.7,
+                    snippet="intro intro",
+                )
+            ]
+        )
+        srv._state.hybrid = mock_hybrid
+
+        try:
+            summary = await srv.search(query="intro", collection="documents")
+            assert raw_token not in summary
+            assert "search(doc_id=" in summary
+
+            raw = await srv.search(doc_id="doc_raw")
+            assert raw_token in raw
+        finally:
+            srv._state = old_state
