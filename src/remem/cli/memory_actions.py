@@ -91,18 +91,9 @@ def handle_recall(store: MemoryBlockStore, args: argparse.Namespace) -> int:
             is_error=True,
         )
         return 1
-    result = store.recall_pack(trigger, project=args.project)
-    lines = [f"Recall Pack: trigger={trigger}"]
-    for section, blocks in result.items():
-        if blocks:
-            lines.append(f"\n## {section} ({len(blocks)})")
-            for b in blocks[:5]:
-                lines.append(
-                    f"- {b.label} (imp={b.importance:.2f}): {preview(b.content)}"
-                )
-    if all(len(blocks) == 0 for blocks in result.values()):
-        lines.append("No memory blocks found for this trigger.")
-    output("\n".join(lines), json_mode=args.json)
+    # Use compact recall for concise, relevance-ordered output
+    compact_output = store.compact_recall_pack(trigger, project=args.project)
+    output(compact_output, json_mode=args.json)
     return 0
 
 

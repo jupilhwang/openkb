@@ -166,6 +166,78 @@ def _resolve_block_params(
     return resolved_desc, resolved_limit, resolved_ro, resolved_project, resolved_tags
 
 
+# Threshold for filtering stale global blocks in project-scoped recall
+_GLOBAL_MIN_IMPORTANCE: float = float(
+    os.environ.get("MEMORY_GLOBAL_MIN_IMPORTANCE", "0.3")
+)
+_GLOBAL_MAX_AGE_DAYS: float = float(
+    os.environ.get("MEMORY_GLOBAL_MAX_AGE_DAYS", "30.0")
+)
+
+
+def _filter_stale_globals(
+    blocks: list["MemoryBlock"], project: str
+) -> list["MemoryBlock"]:
+    """Filter out stale low-importance global blocks from project-scoped recall.
+
+    Keeps:
+    - All blocks that belong to the specified project
+    - Global blocks (project is None) that have importance >= _GLOBAL_MIN_IMPORTANCE
+      OR were created/accessed within _GLOBAL_MAX_AGE_DAYS
+    Removes:
+    - Global blocks that are both low-importance AND old
+    """
+    now = datetime.now(timezone.utc)
+    # Recency factor at the max-age boundary; blocks fresher than this pass
+    _max_age_recency = math.exp(-_DECAY_LAMBDA * _GLOBAL_MAX_AGE_DAYS)
+    result = []
+    for block in blocks:
+        # Always keep project-specific blocks
+        if block.project == project:
+            result.append(block)
+            continue
+        # For global blocks (project is None), apply freshness/importance filter
+        if block.project is None:
+            if block.importance >= _GLOBAL_MIN_IMPORTANCE:
+                result.append(block)
+                continue
+            # Check recency: use last_accessed if available
+            ref_time = block.last_accessed
+            if ref_time:
+                try:
+                    ref_dt = datetime.fromisoformat(ref_time)
+                    if ref_dt.tzinfo is None:
+                        ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+                    age_days = (now - ref_dt).total_seconds() / 86400.0
+                    if age_days <= _GLOBAL_MAX_AGE_DAYS:
+                        result.append(block)
+                        continue
+                except (ValueError, TypeError):
+                    # Malformed timestamp — keep block to be safe
+                    result.append(block)
+                    continue
+            else:
+                # No last_accessed — use decay_score (computed from created_at
+                # by list_with_decay) as a freshness proxy.
+                # decay_score = importance * exp(-lambda * age_days)
+                # A block within max_age has decay_score >= importance * _max_age_recency
+                if block.importance > 0:
+                    freshness_ratio = block.decay_score / block.importance
+                    if freshness_ratio >= _max_age_recency:
+                        result.append(block)
+                        continue
+                else:
+                    # Zero importance — keep to be safe (won't clutter results)
+                    result.append(block)
+                    continue
+            # Block is low-importance, old, and stale — filter it out
+            continue
+        # Blocks from other projects are already excluded by list_with_decay's
+        # project filtering, but just in case:
+        # Skip blocks belonging to a different project
+    return result
+
+
 @dataclass
 class MemoryBlock:
     label: str
@@ -660,8 +732,13 @@ class MemoryBlockStore:
         Supported triggers: session_start, before_task, before_delegate, on_failure.
         Returns dict of section_name → list of MemoryBlocks.
         Each section is bounded by per_section_limit (default 50).
+
+        When project is specified, blocks are sorted by decay score (highest first)
+        and stale low-importance global blocks are filtered out.
         """
         result: dict[str, list[MemoryBlock]] = {}
+
+        # Use decay-aware listing for relevance-based ordering
         kwargs: dict = {
             "scope": "all",
             "project": project,
@@ -670,20 +747,27 @@ class MemoryBlockStore:
             "limit": per_section_limit,
         }
 
+        def _fetch(memory_type: str) -> list[MemoryBlock]:
+            """Fetch blocks with decay-aware ordering and project-aware filtering."""
+            blocks = self.list_with_decay(
+                memory_type=memory_type,
+                **kwargs,
+            )
+            # When project is specified, filter out stale low-importance global blocks
+            if project is not None:
+                blocks = _filter_stale_globals(blocks, project)
+            return blocks
+
         if trigger == "session_start":
-            result["snapshots"] = self.list_blocks(
-                memory_type="session-snapshot", **kwargs
-            )
-            result["error_patterns"] = self.list_blocks(
-                memory_type="error-pattern", **kwargs
-            )
-            result["preferences"] = self.list_blocks(
-                memory_type="user-preference", **kwargs
-            )
-            result["reflexions"] = self.list_blocks(memory_type="reflexion", **kwargs)
-            result["analyses"] = self.list_blocks(memory_type="analysis", **kwargs)
+            result["snapshots"] = _fetch("session-snapshot")
+            result["error_patterns"] = _fetch("error-pattern")
+            result["preferences"] = _fetch("user-preference")
+            result["reflexions"] = _fetch("reflexion")
+            result["analyses"] = _fetch("analysis")
             if include_event_logs:
-                result["event_logs"] = self.list_blocks(
+                # Event logs are ephemeral and session-specific;
+                # they don't need stale-global filtering
+                result["event_logs"] = self.list_with_decay(
                     memory_type="event-log",
                     scope="all",
                     project=project,
@@ -692,35 +776,67 @@ class MemoryBlockStore:
                     limit=per_section_limit,
                 )
         elif trigger == "before_task":
-            result["error_patterns"] = self.list_blocks(
-                memory_type="error-pattern", **kwargs
-            )
-            result["analyses"] = self.list_blocks(memory_type="analysis", **kwargs)
-            result["preferences"] = self.list_blocks(
-                memory_type="user-preference", **kwargs
-            )
+            result["error_patterns"] = _fetch("error-pattern")
+            result["analyses"] = _fetch("analysis")
+            result["preferences"] = _fetch("user-preference")
         elif trigger == "before_delegate":
-            result["snapshots"] = self.list_blocks(
-                memory_type="session-snapshot", **kwargs
-            )
-            result["error_patterns"] = self.list_blocks(
-                memory_type="error-pattern", **kwargs
-            )
-            result["preferences"] = self.list_blocks(
-                memory_type="user-preference", **kwargs
-            )
-            result["handoffs"] = self.list_blocks(memory_type="handoff", **kwargs)
-            result["analyses"] = self.list_blocks(memory_type="analysis", **kwargs)
+            result["snapshots"] = _fetch("session-snapshot")
+            result["error_patterns"] = _fetch("error-pattern")
+            result["preferences"] = _fetch("user-preference")
+            result["handoffs"] = _fetch("handoff")
+            result["analyses"] = _fetch("analysis")
         elif trigger == "on_failure":
-            result["error_patterns"] = self.list_blocks(
-                memory_type="error-pattern", **kwargs
-            )
-            result["reflexions"] = self.list_blocks(memory_type="reflexion", **kwargs)
-            result["snapshots"] = self.list_blocks(
-                memory_type="session-snapshot", **kwargs
-            )
-            result["analyses"] = self.list_blocks(memory_type="analysis", **kwargs)
+            result["error_patterns"] = _fetch("error-pattern")
+            result["reflexions"] = _fetch("reflexion")
+            result["snapshots"] = _fetch("session-snapshot")
+            result["analyses"] = _fetch("analysis")
         return result
+
+    def compact_recall_pack(
+        self,
+        trigger: str,
+        project: str | None = None,
+        per_section_limit: int = 10,
+        max_content_len: int = 120,
+        include_event_logs: bool = False,
+    ) -> str:
+        """Build a compacted text summary of the recall pack.
+
+        Returns a concise string with section headers, block counts,
+        and truncated content — suitable for injection into session context.
+
+        Default per_section_limit is 10 (reduced from recall_pack's 50)
+        for a more focused context window.
+        """
+        pack = self.recall_pack(
+            trigger=trigger,
+            project=project,
+            per_section_limit=per_section_limit,
+            include_event_logs=include_event_logs,
+        )
+
+        lines: list[str] = [f"# Recall Pack (trigger={trigger})"]
+
+        for section, blocks in pack.items():
+            if not blocks:
+                continue
+            lines.append(f"\n## {section} ({len(blocks)})")
+            for b in blocks:
+                # Truncate content for compact display
+                raw = b.content or ""
+                content_preview = raw[:max_content_len]
+                if len(raw) > max_content_len:
+                    content_preview += "..."
+                # Remove newlines for single-line display
+                content_preview = content_preview.replace("\n", " ").strip()
+                lines.append(
+                    f"- **{b.label}** (imp={b.importance:.2f}): {content_preview}"
+                )
+
+        if all(len(blocks) == 0 for blocks in pack.values()):
+            lines.append("\nNo memory blocks found.")
+
+        return "\n".join(lines)
 
     def close(self) -> None:
         """Close SQLite connection (idempotent)."""

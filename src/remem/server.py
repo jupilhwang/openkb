@@ -1577,22 +1577,17 @@ async def _memory_recall(
             "Error",
             f"invalid trigger: '{effective_trigger}'. Use: {', '.join(sorted(valid_triggers))}",
         )
-    result = _memory_store.recall_pack(
-        effective_trigger,
+    # Use compact recall for concise, relevance-ordered output
+    compact_output = _memory_store.compact_recall_pack(
+        trigger=effective_trigger,
         project=project,
         include_event_logs=include_event_logs,
     )
-    lines = [_status("📦", "Recall Pack", f"trigger={effective_trigger}")]
-    for section, blocks in result.items():
-        if blocks:
-            lines.append(f"\n## {section} ({len(blocks)})")
-            for b in blocks[:5]:  # limit per section
-                lines.append(
-                    f"- **{b.label}** (imp={b.importance:.2f}): {_preview(b.content, 100)}"
-                )
-    if all(len(blocks) == 0 for blocks in result.values()):
-        lines.append("No memory blocks found for this trigger.")
-    return "\n".join(lines)
+    return (
+        _status("📦", "Recall Pack", f"trigger={effective_trigger}")
+        + "\n"
+        + compact_output
+    )
 
 
 async def _memory_handoff(
