@@ -18,14 +18,34 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument(
         "--search-root",
         type=str,
+        nargs="*",
         default=None,
-        help="Root directory for file indexing",
+        help="Root directory for file indexing (accepts multiple paths)",
     )
     serve_parser.add_argument(
         "--embedding-model",
         type=str,
         default=None,
         help="Embedding model name",
+    )
+    serve_parser.add_argument(
+        "--transport",
+        type=str,
+        choices=["stdio", "sse", "streamable-http"],
+        default="stdio",
+        help="Transport protocol (default: stdio)",
+    )
+    serve_parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Host to bind HTTP transport (default: 127.0.0.1)",
+    )
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=3927,
+        help="Port for HTTP transport (default: 3927)",
     )
 
     # Each module registers its own parser
@@ -43,13 +63,31 @@ def _build_parser() -> argparse.ArgumentParser:
 def _run_serve(args: argparse.Namespace) -> None:
     from remem import server
 
-    search_root = getattr(args, "search_root", None)
+    search_roots = getattr(args, "search_root", None)
     embedding_model = getattr(args, "embedding_model", None)
-    if search_root:
-        server._cli_search_root = search_root
+    transport = getattr(args, "transport", "stdio")
+    host = getattr(args, "host", "127.0.0.1")
+    port = getattr(args, "port", 3927)
+
+    if search_roots:
+        if isinstance(search_roots, list):
+            server._cli_search_root = search_roots[0]
+            if len(search_roots) > 1:
+                server._cli_additional_roots = search_roots[1:]
+        else:
+            server._cli_search_root = search_roots
     if embedding_model:
         server._cli_embedding_model = embedding_model
-    server.mcp.run(transport="stdio")
+
+    server._cli_transport = transport
+    server._cli_host = host
+    server._cli_port = port
+
+    kwargs: dict = {}
+    if transport != "stdio":
+        kwargs["host"] = host
+        kwargs["port"] = port
+    server.mcp.run(transport=transport, **kwargs)
 
 
 def main() -> None:

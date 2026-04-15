@@ -62,6 +62,12 @@ _maintenance_scheduler: "MaintenanceScheduler | None" = None
 # Auto-detected project name (set during lifespan initialization)
 _project_name: str = ""
 
+# CLI transport configuration (set by __main__.py before mcp.run())
+_cli_transport: str | None = None
+_cli_host: str | None = None
+_cli_port: int | None = None
+_cli_additional_roots: list[str] | None = None
+
 
 def _detect_project_name(search_root: str) -> str:
     """Derive project name from the search root directory basename."""
@@ -612,6 +618,25 @@ async def lifespan(server: FastMCP) -> AsyncIterator[None]:
     bg_task = None
     if _state.hybrid is not None:
         bg_task = asyncio.create_task(_background_index(_state))
+
+    # Index additional search roots (when multiple --search-root paths provided)
+    if (
+        _cli_additional_roots
+        and _state.indexer is not None
+        and _state.hybrid is not None
+    ):
+        for extra_root in _cli_additional_roots:
+            try:
+                new_docs = await _state.indexer.index_additional(extra_root)
+                await _update_search_engines(
+                    _state, _state.indexer, _state.hybrid, new_docs, extra_root
+                )
+                print(
+                    f"[mcp-search] Indexed additional root: {extra_root}",
+                    file=sys.stderr,
+                )
+            except Exception as e:
+                logger.error("Failed to index additional root %s: %s", extra_root, e)
 
     # Start maintenance scheduler for periodic consolidation
     maintenance_task = None
@@ -1979,4 +2004,9 @@ async def _system_status(**kwargs) -> str:
 
 if __name__ == "__main__":
     # mcp.run() manages its own event loop — do NOT wrap in asyncio.run()
-    mcp.run(transport="stdio")
+    transport = _cli_transport or "stdio"
+    kwargs: dict = {}
+    if transport != "stdio":
+        kwargs["host"] = _cli_host or "127.0.0.1"
+        kwargs["port"] = _cli_port or 3927
+    mcp.run(transport=transport, **kwargs)
