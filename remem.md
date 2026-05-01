@@ -408,7 +408,7 @@ At every session start, agents load context. The preferred one-call approach:
 
 **CLI:**
 ```bash
-remem memory recall --trigger session_start --project <auto>
+remem memory recall --trigger session_start --project "<auto>"
 ```
 
 **MCP tool (equivalent):**
@@ -426,7 +426,7 @@ Before handing off to another agent:
 
 **CLI:**
 ```bash
-remem memory recall --trigger before_delegate --project <auto>
+remem memory recall --trigger before_delegate --project "<auto>"
 ```
 
 Optionally persist a handoff block for the receiving agent:
