@@ -1,7 +1,10 @@
 //! Memory tool handlers.
 //!
-//! Implements the `memory_memory` tool functionality.
+//! Implements the `memory` tool functionality.
 
+use chrono::DateTime;
+
+use crate::ctx_resume::{self, ResumeRequest};
 use crate::memory_blocks::{BlockUpdates, ListFilters, MemoryBlock};
 use crate::types::{CONSOLIDATION_DECAY_THRESHOLD, CONSOLIDATION_SIMILARITY_THRESHOLD};
 
@@ -11,7 +14,7 @@ use super::super::McpServer;
 use super::search::MemorySearchParams;
 
 impl McpServer {
-    /// Handle the memory_memory tool.
+    /// Handle the memory tool.
     pub async fn handle_memory(&self, params: MemoryParams) -> String {
         match params.action.as_str() {
             "get" => self.memory_get(params).await,
@@ -519,7 +522,7 @@ impl McpServer {
         }
 
         let store = self.state.memory_store.lock().await;
-        match store.recall(effective_trigger, params.project.as_deref()) {
+        let recall_result = match store.recall(effective_trigger, params.project.as_deref()) {
             Ok(pack) => {
                 let mut lines = vec![status(
                     "📦",
@@ -546,7 +549,48 @@ impl McpServer {
                 }
                 lines.join("\n")
             }
-            Err(e) => status("❌", "Error", &e.to_string()),
+            Err(e) => return status("❌", "Error", &e.to_string()),
+        };
+
+        // If k or since params are provided, also include event store data (ctx_resume logic)
+        if params.k.is_some() || params.since.is_some() {
+            let event_store = match &self.state.event_store {
+                Some(store) => store,
+                None => return recall_result, // No event store, just return memory recall
+            };
+
+            let since = params.since.and_then(|s| {
+                DateTime::parse_from_rfc3339(&s)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+            });
+
+            let req = ResumeRequest {
+                k: params.k.unwrap_or(10) as usize,
+                since,
+                tags: params.tags.unwrap_or_default(),
+                query: params.query,
+            };
+
+            let origin = self.make_origin("recall_resume");
+            let event_guard = event_store.lock().await;
+
+            match ctx_resume::ctx_resume(req, &*store, &*event_guard, origin) {
+                Ok(envelope) => {
+                    let data = envelope
+                        .payload
+                        .data
+                        .as_ref()
+                        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                        .unwrap_or_else(|| "[no event data]".to_string());
+                    format!("{recall_result}\n\n## Event Context\n\n{data}")
+                }
+                Err(e) => {
+                    format!("{recall_result}\n\n⚠️ Event context unavailable: {e}")
+                }
+            }
+        } else {
+            recall_result
         }
     }
 

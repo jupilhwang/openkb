@@ -4,7 +4,7 @@
 
 use rmcp::schemars;
 
-/// Parameters for the `memory_search` tool.
+/// Parameters for the `search` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SearchParams {
     /// Search query text.
@@ -42,7 +42,7 @@ pub struct SearchParams {
     pub project: Option<String>,
 }
 
-/// Parameters for the `memory_memory` tool.
+/// Parameters for the `memory` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct MemoryParams {
     /// Action to perform.
@@ -118,14 +118,20 @@ pub struct MemoryParams {
     /// Body (deprecated, kept for backwards compat).
     #[schemars(description = "Body (deprecated)")]
     pub body: Option<String>,
+    /// Top-K events for recall (1-100, default 10). Merged from ctx_resume.
+    #[schemars(description = "Top-K events for recall (1-100, default 10)")]
+    pub k: Option<u32>,
+    /// RFC3339 timestamp filter for recall. Merged from ctx_resume.
+    #[schemars(description = "RFC3339 timestamp filter for recall")]
+    pub since: Option<String>,
 }
 
-/// Parameters for the `memory_system` tool.
+/// Parameters for the `system` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SystemParams {
     /// Action to perform.
     #[schemars(
-        description = "Action: 'index', 'onboarding', 'check_onboarding', 'maintenance', or 'status'"
+        description = "Action: 'index', 'onboarding', 'check_onboarding', 'maintenance', 'status', 'compress', 'doctor', or 'stats'"
     )]
     pub action: String,
     /// Path for index/onboarding actions.
@@ -134,4 +140,32 @@ pub struct SystemParams {
     /// Project name.
     #[schemars(description = "Project name")]
     pub project: Option<String>,
+    /// JSON source for compress action. Merged from ctx_meta.
+    #[schemars(description = "JSON source value (for compress action)")]
+    pub source: Option<serde_json::Value>,
+    /// Max chars for compress summary (default 120). Merged from ctx_meta.
+    #[schemars(description = "Max chars for summary (compress action, default 120)")]
+    pub max_chars: Option<u32>,
+}
+
+/// Parameters for the `ctx_execute` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CtxExecuteParams {
+    /// Script language: 'bash' or 'python'.
+    #[schemars(description = "Script language: 'bash' or 'python'")]
+    pub lang: String,
+    /// Script body to execute in the sandbox.
+    #[schemars(description = "Script body to execute (must be non-empty)")]
+    pub script: String,
+    /// Wall-clock timeout in milliseconds (default 30000, max 300000).
+    #[schemars(description = "Timeout in ms (default 30000, max 300000)")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Parameters for the `ctx_fetch` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CtxFetchParams {
+    /// Execution artifact handle in `sha256:<64-hex>` format.
+    #[schemars(description = "Execution artifact handle: sha256:<64 lowercase hex chars>")]
+    pub handle: String,
 }

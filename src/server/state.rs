@@ -4,10 +4,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
+use crate::bm25::BM25Search;
 use crate::config::Config;
+use crate::ctx_fetch::HandleStore;
+use crate::event_log::EventStore;
 use crate::memory_blocks::MemoryBlockStore;
 use crate::types::Document;
 
@@ -19,9 +23,14 @@ pub struct AppState {
     pub config: Config,
     pub memory_store: Mutex<MemoryBlockStore>,
     pub documents: Mutex<HashMap<String, Document>>,
+    pub bm25_index: Mutex<BM25Search>,
     pub indexing_complete: AtomicBool,
     pub bm25_ready: AtomicBool,
     pub project_name: String,
+    /// Event log store for ctx_resume, ctx_doctor, ctx_stats.
+    pub event_store: Option<Mutex<EventStore>>,
+    /// Handle store for ctx_fetch and ctx_execute.
+    pub handle_store: Option<Arc<dyn HandleStore>>,
 }
 
 impl AppState {
@@ -37,9 +46,40 @@ impl AppState {
             config,
             memory_store: Mutex::new(memory_store),
             documents: Mutex::new(HashMap::new()),
+            bm25_index: Mutex::new(BM25Search::new()),
             indexing_complete: AtomicBool::new(false),
             bm25_ready: AtomicBool::new(false),
             project_name,
+            event_store: None,
+            handle_store: None,
+        }
+    }
+
+    /// Create AppState with all optional stores configured.
+    pub fn with_stores(
+        config: Config,
+        memory_store: MemoryBlockStore,
+        event_store: EventStore,
+        handle_store: Arc<dyn HandleStore>,
+    ) -> Self {
+        let project_name = config
+            .search_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        Self {
+            config,
+            memory_store: Mutex::new(memory_store),
+            documents: Mutex::new(HashMap::new()),
+            bm25_index: Mutex::new(BM25Search::new()),
+            indexing_complete: AtomicBool::new(false),
+            bm25_ready: AtomicBool::new(false),
+            project_name,
+            event_store: Some(Mutex::new(event_store)),
+            handle_store: Some(handle_store),
         }
     }
 }
+
+

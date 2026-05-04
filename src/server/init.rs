@@ -78,3 +78,116 @@ pub fn init_app_state(config: Config) -> std::result::Result<Arc<AppState>, Reme
 
     Ok(Arc::new(AppState::new(config, memory_store)))
 }
+
+/// Perform boot-time document indexing and BM25 index construction.
+///
+/// This function is designed to be called from a background task (`tokio::spawn`).
+/// It indexes all documents under `search_root`, stores them in `AppState.documents`,
+/// builds the BM25 index, and sets the readiness flags.
+///
+/// Used by tests to validate the indexing logic. The actual boot wiring
+/// is in `main.rs` (inlined in the `tokio::spawn` block).
+#[cfg(test)]
+pub(crate) async fn boot_index(state: Arc<AppState>) {
+    let search_root = state.config.search_root.clone();
+
+    // Run file indexing (blocking I/O) on a blocking thread
+    let docs = tokio::task::spawn_blocking(move || {
+        crate::indexer::FileIndexer::new(search_root).index()
+    })
+    .await
+    .unwrap_or_default();
+
+    let doc_count = docs.len();
+    let search_root_display = state.config.search_root.display().to_string();
+
+    // Store documents and build BM25 index
+    {
+        let mut doc_map = state.documents.lock().await;
+        let mut bm25 = state.bm25_index.lock().await;
+
+        for doc in &docs {
+            doc_map.insert(doc.id.clone(), doc.clone());
+            let tokens = crate::tokenizer::tokenize(&doc.content);
+            bm25.add_document(&doc.id, &tokens);
+        }
+    }
+
+    // Signal readiness
+    state
+        .indexing_complete
+        .store(true, std::sync::atomic::Ordering::Release);
+    state
+        .bm25_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    eprintln!("[remem] Indexed {doc_count} documents from {search_root_display}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn test_config(dir: &Path) -> Config {
+        Config {
+            search_root: dir.to_path_buf(),
+            db_path: dir.join("index.sqlite"),
+            cache_dir: dir.to_path_buf(),
+            embedding_model: "test-model".to_string(),
+            embedding_base_url: "http://localhost:11434/v1".to_string(),
+            use_reranker: false,
+            memory_max_entries: 2000,
+            memory_max_bytes: 10_485_760,
+            memory_purge_grace_days: 30,
+            maintenance_interval_minutes: 30,
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_index_sets_flags_and_indexes_documents() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Create test files
+        std::fs::write(dir.path().join("hello.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.path().join("readme.md"), "# Hello World").unwrap();
+
+        let config = test_config(dir.path());
+        let store = MemoryBlockStore::in_memory().unwrap();
+        let state = Arc::new(AppState::new(config, store));
+
+        // Before boot_index: flags are false, no documents
+        assert!(!state.indexing_complete.load(Ordering::Acquire));
+        assert!(!state.bm25_ready.load(Ordering::Acquire));
+        assert!(state.documents.lock().await.is_empty());
+
+        // Run boot_index
+        boot_index(state.clone()).await;
+
+        // After boot_index: flags are true, documents are indexed
+        assert!(state.indexing_complete.load(Ordering::Acquire));
+        assert!(state.bm25_ready.load(Ordering::Acquire));
+
+        let docs = state.documents.lock().await;
+        assert_eq!(docs.len(), 2);
+
+        // BM25 index should have documents
+        let bm25 = state.bm25_index.lock().await;
+        let results = bm25.search(&[String::from("hello")], 5);
+        assert!(!results.is_empty(), "BM25 should find 'hello' in indexed docs");
+    }
+
+    #[tokio::test]
+    async fn boot_index_handles_empty_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let config = test_config(dir.path());
+        let store = MemoryBlockStore::in_memory().unwrap();
+        let state = Arc::new(AppState::new(config, store));
+
+        boot_index(state.clone()).await;
+
+        assert!(state.indexing_complete.load(Ordering::Acquire));
+        assert!(state.bm25_ready.load(Ordering::Acquire));
+        assert!(state.documents.lock().await.is_empty());
+    }
+}

@@ -1,7 +1,8 @@
 //! MCP server module for remem.
 //!
-//! Provides a JSON-RPC stdio server with three tools: `memory_search`, `memory_memory`,
-//! and `memory_system`. Uses the `rmcp` crate for MCP protocol handling.
+//! Provides a JSON-RPC stdio server with five tools: `search`, `memory`,
+//! `system`, `ctx_execute`, and `ctx_fetch`.
+//! Uses the `rmcp` crate for MCP protocol handling.
 //!
 //! Architecture:
 //! - `AppState` holds all shared mutable state behind `tokio::sync::Mutex`
@@ -29,7 +30,10 @@ pub use format::{
     format_related_to, preview, status,
 };
 pub use init::{init_app_state, migrate_cache_dir, seed_default_blocks};
-pub use params::{MemoryParams, SearchParams, SystemParams};
+pub use params::{
+    CtxExecuteParams, CtxFetchParams, MemoryParams, SearchParams,
+    SystemParams,
+};
 pub use state::AppState;
 
 // ---------------------------------------------------------------------------
@@ -73,24 +77,43 @@ impl McpServer {
 #[tool(tool_box)]
 impl McpServer {
     #[tool(
+        name = "search",
         description = "Unified search across documents and memory collections.\n\n- Set doc_id to retrieve a specific document by ID.\n- collection: 'documents' (default), 'memory', or 'all'\n- mode: 'hybrid' (default), 'bm25', or 'semantic' (only for documents collection)"
     )]
-    async fn memory_search(&self, #[tool(aggr)] params: SearchParams) -> String {
+    async fn search(&self, #[tool(aggr)] params: SearchParams) -> String {
         self.handle_search(params).await
     }
 
     #[tool(
-        description = "Unified memory block operations: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote.\n\nNote: 'log' action has been removed — use 'set' with tags=['event-log'] instead."
+        name = "memory",
+        description = "Unified memory block operations: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote.\n\nNote: 'log' action has been removed — use 'set' with tags=['event-log'] instead.\n\nFor recall action: optionally pass k (top-K events, 1-100) and since (RFC3339 timestamp) to include event store data."
     )]
-    async fn memory_memory(&self, #[tool(aggr)] params: MemoryParams) -> String {
+    async fn memory(&self, #[tool(aggr)] params: MemoryParams) -> String {
         self.handle_memory(params).await
     }
 
     #[tool(
-        description = "System operations: index a directory, run project onboarding, check onboarding status, trigger maintenance, or show status."
+        name = "system",
+        description = "System operations: index a directory, run project onboarding, check onboarding status, trigger maintenance, show status, compress JSON, run doctor health probe, or get aggregate stats."
     )]
-    async fn memory_system(&self, #[tool(aggr)] params: SystemParams) -> String {
+    async fn system(&self, #[tool(aggr)] params: SystemParams) -> String {
         self.handle_system(params).await
+    }
+
+    #[tool(
+        name = "ctx_execute",
+        description = "Execute sandboxed code (think-in-code pattern). Runs a script in bash or python with a timeout, captures stdout/stderr/exit-code. Large outputs are stored as handles resolvable via ctx_fetch."
+    )]
+    async fn ctx_execute(&self, #[tool(aggr)] params: CtxExecuteParams) -> String {
+        self.handle_ctx_execute(params).await
+    }
+
+    #[tool(
+        name = "ctx_fetch",
+        description = "Fetch an execution artifact handle produced by ctx_execute. Resolves a sha256:<hex> handle and returns the stored payload inline."
+    )]
+    async fn ctx_fetch(&self, #[tool(aggr)] params: CtxFetchParams) -> String {
+        self.handle_ctx_fetch(params).await
     }
 }
 
@@ -191,6 +214,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(result.contains("✅"), "Expected success, got: {result}");
@@ -222,6 +247,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(result.contains("hello world"), "Expected content, got: {result}");
@@ -259,6 +286,8 @@ mod tests {
             trigger: None,
             title: None,
             body: None,
+            k: None,
+            since: None,
         };
         server.handle_memory(set_params).await;
 
@@ -287,6 +316,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(result.contains("✅"), "Expected success, got: {result}");
@@ -318,6 +349,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(result.contains("not found"), "Expected not found, got: {result}");
@@ -389,6 +422,8 @@ mod tests {
                 action: "status".to_string(),
                 path: None,
                 project: None,
+                source: None,
+                max_chars: None,
             })
             .await;
         assert!(
@@ -410,6 +445,8 @@ mod tests {
                 action: "check_onboarding".to_string(),
                 path: None,
                 project: None,
+                source: None,
+                max_chars: None,
             })
             .await;
         assert!(
@@ -450,6 +487,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(
@@ -490,6 +529,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(result.contains("Removed"), "Expected removed, got: {result}");
@@ -528,6 +569,8 @@ mod tests {
                 trigger: Some("session_start".to_string()),
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(
@@ -568,6 +611,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(
@@ -650,6 +695,8 @@ mod tests {
                 action: "bogus".to_string(),
                 path: None,
                 project: None,
+                source: None,
+                max_chars: None,
             })
             .await;
         assert!(
@@ -690,6 +737,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(
@@ -731,6 +780,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(
@@ -773,6 +824,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
 
@@ -802,6 +855,8 @@ mod tests {
                 trigger: None,
                 title: None,
                 body: None,
+                k: None,
+                since: None,
             })
             .await;
         assert!(
@@ -923,6 +978,8 @@ mod tests {
                     trigger: None,
                     title: None,
                     body: None,
+                    k: None,
+                    since: None,
                 })
                 .await;
         }
@@ -971,6 +1028,8 @@ mod tests {
                 action: "index".to_string(),
                 path: Some("../../../etc".to_string()),
                 project: None,
+                source: None,
+                max_chars: None,
             })
             .await;
 
@@ -996,6 +1055,8 @@ mod tests {
                 action: "index".to_string(),
                 path: Some("/etc".to_string()),
                 project: None,
+                source: None,
+                max_chars: None,
             })
             .await;
 
@@ -1025,6 +1086,8 @@ mod tests {
                 action: "index".to_string(),
                 path: Some(subdir.to_string_lossy().to_string()),
                 project: None,
+                source: None,
+                max_chars: None,
             })
             .await;
 
@@ -1055,6 +1118,8 @@ mod tests {
                 action: "index".to_string(),
                 path: Some(symlink_path.to_string_lossy().to_string()),
                 project: None,
+                source: None,
+                max_chars: None,
             })
             .await;
 

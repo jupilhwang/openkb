@@ -1,9 +1,10 @@
 //! System tool handlers.
 //!
-//! Implements the `memory_system` tool functionality.
+//! Implements the `system` tool functionality including actions merged from ctx_meta.
 
 use std::sync::atomic::Ordering;
 
+use crate::ctx_meta::{self, CompressRequest};
 use crate::indexer::FileIndexer;
 use crate::memory_blocks::MemoryBlock;
 use crate::onboarding;
@@ -14,7 +15,7 @@ use super::super::params::SystemParams;
 use super::super::McpServer;
 
 impl McpServer {
-    /// Handle the memory_system tool.
+    /// Handle the system tool.
     pub async fn handle_system(&self, params: SystemParams) -> String {
         match params.action.as_str() {
             "index" => self.system_index(params).await,
@@ -22,12 +23,16 @@ impl McpServer {
             "check_onboarding" => self.system_check_onboarding().await,
             "maintenance" => self.system_maintenance().await,
             "status" => self.system_status().await,
+            "compress" => self.system_compress(params).await,
+            "doctor" => self.system_doctor().await,
+            "stats" => self.system_stats().await,
             other => status(
                 "❌",
                 "Error",
                 &format!(
                     "invalid action: '{other}'. Use 'index', 'onboarding', \
-                     'check_onboarding', 'maintenance', or 'status'"
+                     'check_onboarding', 'maintenance', 'status', 'compress', \
+                     'doctor', or 'stats'"
                 ),
             ),
         }
@@ -205,5 +210,93 @@ impl McpServer {
         lines.push(format!("**Documents indexed**: {doc_count}"));
 
         lines.join("\n")
+    }
+
+    // -----------------------------------------------------------------------
+    // Actions merged from ctx_meta
+    // -----------------------------------------------------------------------
+
+    async fn system_compress(&self, params: SystemParams) -> String {
+        let source = match params.source {
+            Some(v) => v,
+            None => {
+                return "❌ 'source' is required for compress action.".to_string();
+            }
+        };
+
+        let req = CompressRequest {
+            source,
+            max_chars: params.max_chars.map(|c| c as usize),
+        };
+
+        let origin = self.make_origin("system_compress");
+
+        match ctx_meta::ctx_compress(req, origin) {
+            Ok(envelope) => {
+                let summary = &envelope.payload.summary;
+                let data = envelope
+                    .payload
+                    .data
+                    .as_ref()
+                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                    .unwrap_or_else(|| "[no data]".to_string());
+                format!("✅ {summary}\n\n{data}")
+            }
+            Err(e) => format!("❌ compress error: {e}"),
+        }
+    }
+
+    async fn system_doctor(&self) -> String {
+        let event_store = match &self.state.event_store {
+            Some(store) => store,
+            None => {
+                return "❌ doctor not configured: event store not initialized.".to_string();
+            }
+        };
+
+        let origin = self.make_origin("system_doctor");
+        let memory_store = self.state.memory_store.lock().await;
+        let event_guard = event_store.lock().await;
+
+        match ctx_meta::ctx_doctor(&*memory_store, &*event_guard, origin) {
+            Ok(envelope) => {
+                let summary = &envelope.payload.summary;
+                let data = envelope
+                    .payload
+                    .data
+                    .as_ref()
+                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                    .unwrap_or_else(|| "[no data]".to_string());
+                format!("✅ {summary}\n\n{data}")
+            }
+            Err(e) => format!("❌ doctor error: {e}"),
+        }
+    }
+
+    async fn system_stats(&self) -> String {
+        let event_store = match &self.state.event_store {
+            Some(store) => store,
+            None => {
+                return "❌ stats not configured: event store not initialized.".to_string();
+            }
+        };
+
+        let origin = self.make_origin("system_stats");
+        let memory_store = self.state.memory_store.lock().await;
+        let event_guard = event_store.lock().await;
+
+        match ctx_meta::ctx_stats(&*memory_store, &*event_guard, origin) {
+            Ok(envelope) => {
+                let summary = &envelope.payload.summary;
+                let data = envelope
+                    .payload
+                    .data
+                    .as_ref()
+                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                    .unwrap_or_else(|| "[no data]".to_string());
+                format!("✅ {summary}\n\n{data}")
+            }
+            Err(e) => format!("❌ stats error: {e}"),
+        }
     }
 }

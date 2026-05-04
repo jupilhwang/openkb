@@ -2,7 +2,12 @@
 //!
 //! Implements the `memory_search` tool functionality.
 
+use std::sync::atomic::Ordering;
+
+use crate::bm25::BM25Search;
 use crate::memory_blocks::{ListFilters, MemoryBlock};
+use crate::tokenizer::tokenize;
+use crate::types::{Document, SEARCH_EXCLUDED_PATH_PATTERNS, SNIPPET_MAX_LEN};
 
 use super::super::format::{format_matched_blocks, status};
 use super::super::params::SearchParams;
@@ -28,15 +33,10 @@ impl McpServer {
         let query = params.query.as_deref().unwrap_or("");
         let collection = params.collection.as_deref().unwrap_or("documents");
         let limit = params.limit.unwrap_or(5).clamp(1, 100) as usize;
+        let path_excludes = params.path_excludes.as_deref();
 
         match collection {
-            "documents" => {
-                status(
-                    "ℹ️",
-                    "Documents search",
-                    "document hybrid search not yet wired (use memory collection)",
-                )
-            }
+            "documents" => self.search_documents(query, limit, path_excludes).await,
             "memory" => {
                 self.search_memory(
                     query,
@@ -52,7 +52,7 @@ impl McpServer {
                 .await
             }
             "all" => {
-                // Search memory (documents not yet wired)
+                let doc_result = self.search_documents(query, limit, path_excludes).await;
                 let memory_result = self
                     .search_memory(
                         query,
@@ -66,7 +66,7 @@ impl McpServer {
                         },
                     )
                     .await;
-                format!("## Memory\n\n{memory_result}")
+                format!("## Documents\n\n{doc_result}\n\n## Memory\n\n{memory_result}")
             }
             other => status(
                 "❌",
@@ -96,6 +96,79 @@ impl McpServer {
             }
             None => status("❌", "Error", &format!("document not found: {doc_id}")),
         }
+    }
+
+    /// Search indexed documents using BM25 scoring.
+    ///
+    /// Uses the pre-built BM25 index from AppState (populated by boot_index).
+    /// Falls back to on-the-fly indexing if bm25_ready is false but
+    /// indexing_complete is true.
+    pub(crate) async fn search_documents(
+        &self,
+        query: &str,
+        limit: usize,
+        path_excludes: Option<&[String]>,
+    ) -> String {
+        if !self.state.indexing_complete.load(Ordering::Relaxed) {
+            return status(
+                "⏳",
+                "Indexing in progress",
+                "document index is still building, try again shortly",
+            );
+        }
+
+        if query.trim().is_empty() {
+            return status(
+                "ℹ️",
+                "No query",
+                "provide a query to search documents",
+            );
+        }
+
+        let docs = self.state.documents.lock().await;
+        if docs.is_empty() {
+            return status("ℹ️", "No documents", "no documents indexed yet");
+        }
+
+        let query_tokens = tokenize(query);
+
+        // Use pre-built BM25 index if ready, otherwise build on-the-fly
+        let results = if self.state.bm25_ready.load(Ordering::Relaxed) {
+            let bm25 = self.state.bm25_index.lock().await;
+            bm25.search(&query_tokens, limit * 3)
+        } else {
+            let bm25 = build_bm25_from_docs(&docs, path_excludes);
+            bm25.search(&query_tokens, limit * 3)
+        };
+
+        // Enrich results: apply path filtering, extract snippets
+        let scored: Vec<ScoredDocument> = results
+            .into_iter()
+            .filter_map(|sr| {
+                let doc = docs.get(&sr.id)?;
+                if is_path_excluded(&doc.path, path_excludes) {
+                    return None;
+                }
+                let snippet = extract_query_snippet(&doc.content, query);
+                Some(ScoredDocument {
+                    id: sr.id,
+                    path: doc.path.clone(),
+                    score: sr.score,
+                    snippet,
+                })
+            })
+            .take(limit)
+            .collect();
+
+        if scored.is_empty() {
+            return status(
+                "ℹ️",
+                "No results",
+                &format!("no documents matching '{query}'"),
+            );
+        }
+
+        format_document_results(&scored)
     }
 
     /// Search memory blocks with filtering.
@@ -217,4 +290,91 @@ fn apply_decay_scoring(blocks: &mut [MemoryBlock]) {
             .partial_cmp(&a.decay_score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+}
+
+// ---------------------------------------------------------------------------
+// Document search helpers
+// ---------------------------------------------------------------------------
+
+/// A scored document result ready for formatting.
+struct ScoredDocument {
+    id: String,
+    path: String,
+    score: f64,
+    snippet: String,
+}
+
+/// Check if a document path should be excluded.
+fn is_path_excluded(path: &str, custom_excludes: Option<&[String]>) -> bool {
+    for pattern in SEARCH_EXCLUDED_PATH_PATTERNS {
+        if path.contains(pattern) {
+            return true;
+        }
+    }
+    if let Some(excludes) = custom_excludes {
+        for pattern in excludes {
+            if path.contains(pattern.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build a BM25 index on-the-fly from a documents HashMap.
+///
+/// Used as fallback when the pre-built index is not yet ready.
+fn build_bm25_from_docs(
+    docs: &std::collections::HashMap<String, Document>,
+    path_excludes: Option<&[String]>,
+) -> BM25Search {
+    let mut bm25 = BM25Search::new();
+    for (id, doc) in docs.iter() {
+        if is_path_excluded(&doc.path, path_excludes) {
+            continue;
+        }
+        let tokens = tokenize(&doc.content);
+        bm25.add_document(id, &tokens);
+    }
+    bm25
+}
+
+/// Extract a snippet around the first query term match.
+fn extract_query_snippet(content: &str, query: &str) -> String {
+    let content_lower = content.to_lowercase();
+    let terms: Vec<&str> = query.split_whitespace().collect();
+
+    for term in &terms {
+        let term_lower = term.to_lowercase();
+        if let Some(idx) = content_lower.find(&term_lower) {
+            let start = idx.saturating_sub(SNIPPET_MAX_LEN / 3);
+            let end = (start + SNIPPET_MAX_LEN).min(content.len());
+            // Ensure we don't split UTF-8
+            let start = content.floor_char_boundary(start);
+            let end = content.floor_char_boundary(end);
+            let prefix = if start > 0 { "..." } else { "" };
+            let suffix = if end < content.len() { "..." } else { "" };
+            return format!("{prefix}{}{suffix}", &content[start..end]);
+        }
+    }
+
+    // Fallback: beginning of content
+    let end = content.len().min(SNIPPET_MAX_LEN);
+    let end = content.floor_char_boundary(end);
+    let suffix = if end < content.len() { "..." } else { "" };
+    format!("{}{suffix}", &content[..end])
+}
+
+/// Format scored document results into markdown output.
+fn format_document_results(results: &[ScoredDocument]) -> String {
+    let mut lines = Vec::with_capacity(results.len() * 4);
+    for (i, r) in results.iter().enumerate() {
+        lines.push(format!("### {}. {} (score: {:.4})", i + 1, r.id, r.score));
+        if !r.path.is_empty() {
+            lines.push(format!("**Path**: {}", r.path));
+        }
+        lines.push(format!("> {}", r.snippet.replace('\n', "\n> ")));
+        lines.push(String::new());
+    }
+    lines.join("\n")
 }

@@ -4,7 +4,9 @@
 //! - `search` - Search tool handlers
 //! - `memory` - Memory tool handlers
 //! - `system` - System tool handlers
+//! - `ctx` - Context-mode tool handlers (execute, fetch, resume, meta)
 
+pub mod ctx;
 pub mod memory;
 pub mod search;
 pub mod system;

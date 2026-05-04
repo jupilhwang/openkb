@@ -37,6 +37,8 @@ pub enum Commands {
     Search(search_cmd::SearchArgs),
     /// System management (status, index, onboarding).
     System(system_cmd::SystemArgs),
+    /// Start the MCP server on stdio transport.
+    Serve,
 }
 
 #[cfg(test)]
