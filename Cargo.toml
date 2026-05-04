@@ -1,0 +1,72 @@
+[package]
+name = "remem"
+version = "0.1.0"
+edition = "2021"
+description = "Memory and knowledge engine for AI coding assistants"
+license = "MIT"
+
+[[bin]]
+name = "remem"
+path = "src/main.rs"
+
+[lib]
+name = "remem"
+path = "src/lib.rs"
+
+[dependencies]
+# MCP Server
+rmcp = { version = "0.1", features = ["server", "transport-io"] }
+
+# Database
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Async
+tokio = { version = "1", features = ["full"] }
+
+# HTTP
+reqwest = { version = "0.12", features = ["json"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yml = "0.0.12"
+
+# File watching
+notify = "7"
+
+# Unicode
+unicode-segmentation = "1.12"
+
+# Text similarity
+strsim = "0.11"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Home directory
+dirs = "6"
+
+# Utilities
+base64 = "0.22"
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+once_cell = "1"
+ulid = { version = "1", features = ["serde"] }
+
+# Unix syscalls (setrlimit, setsid, kill) — ctx_execute sandbox
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio-test = "0.4"
+serial_test = "3"
+jsonschema = { version = "0.18", default-features = false, features = ["draft202012"] }

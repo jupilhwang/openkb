@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://remem.local/schemas/envelope.v1.json",
+  "title": "Envelope v1",
+  "type": "object",
+  "required": ["v", "kind", "id", "session", "ts", "origin", "intent", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": "1",
+      "description": "Envelope schema version (string literal \"1\")"
+    },
+    "kind": {
+      "enum": ["req", "res", "evt"],
+      "description": "Request / response / event"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parent_id": {
+      "type": ["string", "null"],
+      "description": "Chains routed calls"
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "origin": {
+      "type": "object",
+      "required": ["tool", "agent"],
+      "additionalProperties": false,
+      "properties": {
+        "tool":    { "type": "string", "minLength": 1 },
+        "agent":   { "type": "string", "minLength": 1 },
+        "project": { "type": ["string", "null"] }
+      }
+    },
+    "intent": {
+      "type": "string",
+      "minLength": 1
+    },
+    "payload": {
+      "type": "object",
+      "required": ["mode", "summary", "size_bytes", "truncated"],
+      "additionalProperties": false,
+      "properties": {
+        "mode":       { "enum": ["inline", "handle"] },
+        "summary":    { "type": "string", "minLength": 1, "maxLength": 120, "description": "Caveman style, mandatory" },
+        "data":       { "description": "Inline payload; present only when mode=inline" },
+        "doc_id":     { "type": "string", "description": "Handle reference; present only when mode=handle" },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "truncated":  { "type": "boolean", "default": false }
+      },
+      "oneOf": [
+        { "required": ["data"],   "not": { "required": ["doc_id"] } },
+        { "required": ["doc_id"], "not": { "required": ["data"] } }
+      ]
+    },
+    "refs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "error": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "code":    { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "ctx_hint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "importance":        { "type": "number", "minimum": 0, "maximum": 1 },
+        "ttl":               { "enum": ["session", "project", "durable"] },
+        "compress_as_event": { "type": "boolean" },
+        "route":             { "enum": ["inline", "sandbox", "fetch-on-demand"] }
+      }
+    }
+  }
+}

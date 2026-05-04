@@ -1,0 +1,383 @@
+/// RRF fusion orchestrator combining BM25 + FTS5 + Semantic + Reranker.
+///
+/// Ported from Python `hybrid.py`. Provides multi-engine search with
+/// Reciprocal Rank Fusion, proximity boosting, and snippet extraction.
+use std::collections::HashMap;
+
+use crate::bm25::BM25Search;
+use crate::error::Result;
+use crate::fts5::FTS5Search;
+use crate::fuzzy::FuzzyCorrector;
+use crate::reranker::Reranker;
+use crate::semantic::{OllamaEmbeddingClient, SemanticSearch};
+use crate::types::{Document, HybridResult, SearchResult, RRF_K, RERANK_TOP_N, SNIPPET_MAX_LEN};
+
+/// Hybrid search engine combining multiple search backends.
+pub struct HybridSearch {
+    fts5: FTS5Search,
+    semantic: Option<SemanticSearch<OllamaEmbeddingClient>>,
+    bm25: Option<BM25Search>,
+    reranker: Option<Reranker>,
+    fuzzy: Option<FuzzyCorrector>,
+}
+
+impl HybridSearch {
+    /// Create a new hybrid search engine.
+    pub fn new(
+        fts5: FTS5Search,
+        semantic: Option<SemanticSearch<OllamaEmbeddingClient>>,
+        bm25: Option<BM25Search>,
+        reranker: Option<Reranker>,
+        fuzzy: Option<FuzzyCorrector>,
+    ) -> Self {
+        Self {
+            fts5,
+            semantic,
+            bm25,
+            reranker,
+            fuzzy,
+        }
+    }
+
+    /// Search with optional fuzzy correction fallback.
+    pub async fn search(
+        &self,
+        conn: &rusqlite::Connection,
+        query: &str,
+        limit: usize,
+        documents: &HashMap<String, Document>,
+    ) -> Result<Vec<HybridResult>> {
+        let results = self.execute_search(conn, query, limit, documents).await?;
+        if results.is_empty() {
+            if let Some(ref fuzzy) = self.fuzzy {
+                let terms: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+                let corrected = fuzzy.correct_query(&terms);
+                let corrected_query = corrected.join(" ");
+                if corrected_query != query.to_lowercase() {
+                    return self.execute_search(conn, &corrected_query, limit, documents).await;
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Core search: BM25+FTS5+semantic → RRF → proximity → rerank → snippets.
+    async fn execute_search(
+        &self,
+        conn: &rusqlite::Connection,
+        query: &str,
+        limit: usize,
+        documents: &HashMap<String, Document>,
+    ) -> Result<Vec<HybridResult>> {
+        let n = (limit * 10).clamp(50, 200);
+
+        // FTS5 search (synchronous)
+        let fts5_results = self.fts5.search(conn, query, n)?;
+
+        // BM25 search (synchronous)
+        let bm25_results = match &self.bm25 {
+            Some(bm25) => {
+                let tokens: Vec<String> = query.split_whitespace().map(String::from).collect();
+                bm25.search(&tokens, n)
+            }
+            None => Vec::new(),
+        };
+
+        // Semantic search (async)
+        let semantic_results = match &self.semantic {
+            Some(semantic) => semantic.search(conn, query, n).await?,
+            None => Vec::new(),
+        };
+
+        // RRF fusion
+        let mut fused = rrf_fusion(&bm25_results, &fts5_results, &semantic_results);
+
+        // Proximity boost
+        let query_terms: Vec<&str> = query.split_whitespace().collect();
+        if query_terms.len() >= 2 && !fused.is_empty() {
+            apply_proximity_boost(&mut fused, &query_terms, documents);
+        }
+
+        // Reranking
+        if let Some(ref reranker) = self.reranker {
+            if reranker.is_enabled() {
+                let passages: Vec<(String, f64)> = fused
+                    .iter()
+                    .take(RERANK_TOP_N)
+                    .map(|r| (r.id.clone(), r.score))
+                    .collect();
+                let reranked = reranker.rerank(query, &passages, limit);
+                let score_map: HashMap<String, f64> = reranked.into_iter().collect();
+                fused.retain(|r| score_map.contains_key(&r.id));
+                for r in &mut fused {
+                    if let Some(&new_score) = score_map.get(&r.id) {
+                        r.rerank_score = new_score;
+                    }
+                }
+                fused.sort_by(|a, b| b.rerank_score.partial_cmp(&a.rerank_score).unwrap_or(std::cmp::Ordering::Equal));
+            }
+        }
+
+        fused.truncate(limit);
+
+        // Add snippets
+        for r in &mut fused {
+            if let Some(doc) = documents.get(&r.id) {
+                r.snippet = Some(extract_snippet(&doc.content, query, SNIPPET_MAX_LEN));
+            }
+        }
+
+        Ok(fused)
+    }
+}
+
+/// Apply Reciprocal Rank Fusion across multiple result lists.
+///
+/// RRF formula: `rrf[id] += 1.0 / (RRF_K + rank + 1)` for each list.
+pub fn rrf_fusion(
+    bm25: &[SearchResult],
+    fts5: &[SearchResult],
+    semantic: &[SearchResult],
+) -> Vec<HybridResult> {
+    let mut rrf_scores: HashMap<String, f64> = HashMap::new();
+    let mut bm25_scores: HashMap<String, f64> = HashMap::new();
+    let mut fts5_scores: HashMap<String, f64> = HashMap::new();
+    let mut semantic_scores: HashMap<String, f64> = HashMap::new();
+
+    for (rank, r) in bm25.iter().enumerate() {
+        *rrf_scores.entry(r.id.clone()).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+        bm25_scores.insert(r.id.clone(), r.score);
+    }
+    for (rank, r) in fts5.iter().enumerate() {
+        *rrf_scores.entry(r.id.clone()).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+        fts5_scores.insert(r.id.clone(), r.score);
+    }
+    for (rank, r) in semantic.iter().enumerate() {
+        *rrf_scores.entry(r.id.clone()).or_insert(0.0) += 1.0 / (RRF_K + rank as f64 + 1.0);
+        semantic_scores.insert(r.id.clone(), r.score);
+    }
+
+    let mut ranked: Vec<(String, f64)> = rrf_scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    ranked
+        .into_iter()
+        .map(|(id, score)| HybridResult {
+            bm25_score: *bm25_scores.get(&id).unwrap_or(&0.0),
+            fts5_score: *fts5_scores.get(&id).unwrap_or(&0.0),
+            semantic_score: *semantic_scores.get(&id).unwrap_or(&0.0),
+            rerank_score: 0.0,
+            snippet: None,
+            id,
+            score,
+            content: String::new(),
+            path: String::new(),
+        })
+        .collect()
+}
+
+/// Calculate proximity-boosted score: `score * (1 + 1/(1+min_span))`.
+pub fn proximity_boost(score: f64, min_span: usize) -> f64 {
+    score * (1.0 + 1.0 / (1.0 + min_span as f64))
+}
+
+/// Apply proximity boost to top results.
+fn apply_proximity_boost(
+    results: &mut [HybridResult],
+    query_terms: &[&str],
+    documents: &HashMap<String, Document>,
+) {
+    let top_n = results.len().min(RERANK_TOP_N);
+    for r in results.iter_mut().take(top_n) {
+        if let Some(doc) = documents.get(&r.id) {
+            let content_lower = doc.content.to_lowercase();
+            if let Some(span) = find_min_span(&content_lower, query_terms) {
+                r.score = proximity_boost(r.score, span);
+            }
+        }
+    }
+    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+}
+
+/// Find the smallest window in content containing all query terms.
+///
+/// Returns the span in characters, or None if not all terms found.
+fn find_min_span(content_lower: &str, terms: &[&str]) -> Option<usize> {
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+
+    for &term in terms {
+        let term_lower = term.to_lowercase();
+        let mut pos_list = Vec::new();
+        let mut start = 0;
+        while let Some(idx) = content_lower[start..].find(&term_lower) {
+            pos_list.push(start + idx);
+            start += idx + 1;
+        }
+        if pos_list.is_empty() {
+            return None;
+        }
+        positions.insert(term, pos_list);
+    }
+
+    let term_list: Vec<&&str> = positions.keys().collect();
+    let mut min_span = usize::MAX;
+
+    for &start_term in &term_list {
+        for &start_pos in &positions[start_term] {
+            let mut max_end = start_pos;
+            let mut valid = true;
+            for &t in &term_list {
+                let best = positions[t]
+                    .iter()
+                    .min_by_key(|&&p| (p as isize - start_pos as isize).unsigned_abs());
+                match best {
+                    Some(&p) => {
+                        max_end = max_end.max(p + t.len());
+                    }
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                let span = max_end.saturating_sub(start_pos);
+                min_span = min_span.min(span);
+            }
+        }
+    }
+
+    if min_span == usize::MAX {
+        None
+    } else {
+        Some(min_span)
+    }
+}
+
+/// Extract a context window around the first query term match.
+pub fn extract_snippet(content: &str, query: &str, max_len: usize) -> String {
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    let content_lower = content.to_lowercase();
+
+    for term in &terms {
+        let term_lower = term.to_lowercase();
+        if let Some(idx) = content_lower.find(&term_lower) {
+            let start = idx.saturating_sub(max_len / 3);
+            let end = (start + max_len).min(content.len());
+            return content[start..end].to_string();
+        }
+    }
+
+    content[..content.len().min(max_len)].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrf_fusion_combines_results() {
+        let bm25 = vec![
+            SearchResult { id: "d1".into(), score: 10.0, content: String::new(), path: String::new() },
+            SearchResult { id: "d2".into(), score: 5.0, content: String::new(), path: String::new() },
+        ];
+        let fts5 = vec![
+            SearchResult { id: "d2".into(), score: 8.0, content: String::new(), path: String::new() },
+            SearchResult { id: "d3".into(), score: 3.0, content: String::new(), path: String::new() },
+        ];
+        let semantic = vec![];
+
+        let fused = rrf_fusion(&bm25, &fts5, &semantic);
+
+        // d2 appears in both lists → highest RRF score
+        assert_eq!(fused[0].id, "d2");
+        // d2 RRF = 1/(60+1+1) + 1/(60+0+1) = 1/62 + 1/61
+        let expected_d2 = 1.0 / (RRF_K + 2.0) + 1.0 / (RRF_K + 1.0);
+        assert!((fused[0].score - expected_d2).abs() < 1e-10);
+    }
+
+    #[test]
+    fn rrf_fusion_preserves_per_engine_scores() {
+        let bm25 = vec![
+            SearchResult { id: "d1".into(), score: 5.5, content: String::new(), path: String::new() },
+        ];
+        let fts5 = vec![
+            SearchResult { id: "d1".into(), score: 3.3, content: String::new(), path: String::new() },
+        ];
+        let semantic = vec![
+            SearchResult { id: "d1".into(), score: 0.9, content: String::new(), path: String::new() },
+        ];
+
+        let fused = rrf_fusion(&bm25, &fts5, &semantic);
+        assert_eq!(fused.len(), 1);
+        assert!((fused[0].bm25_score - 5.5).abs() < f64::EPSILON);
+        assert!((fused[0].fts5_score - 3.3).abs() < f64::EPSILON);
+        assert!((fused[0].semantic_score - 0.9).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn rrf_fusion_empty_inputs() {
+        let fused = rrf_fusion(&[], &[], &[]);
+        assert!(fused.is_empty());
+    }
+
+    #[test]
+    fn proximity_boost_calculation() {
+        let score = 1.0;
+        let boosted = proximity_boost(score, 5);
+        // 1.0 * (1 + 1/(1+5)) = 1.0 * (1 + 1/6) ≈ 1.1667
+        let expected = 1.0 * (1.0 + 1.0 / 6.0);
+        assert!((boosted - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn proximity_boost_zero_span() {
+        let boosted = proximity_boost(1.0, 0);
+        // 1.0 * (1 + 1/(1+0)) = 1.0 * 2.0 = 2.0
+        assert!((boosted - 2.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn snippet_extraction_finds_term() {
+        let content = "The quick brown fox jumps over the lazy dog";
+        let snippet = extract_snippet(content, "fox", 20);
+        assert!(snippet.contains("fox"));
+    }
+
+    #[test]
+    fn snippet_extraction_fallback_to_start() {
+        let content = "Hello world, this is a test document";
+        let snippet = extract_snippet(content, "nonexistent", 10);
+        assert_eq!(snippet, "Hello worl");
+    }
+
+    #[test]
+    fn snippet_extraction_respects_max_len() {
+        let content = "a".repeat(1000);
+        let snippet = extract_snippet(&content, "a", 50);
+        assert!(snippet.len() <= 50);
+    }
+
+    #[test]
+    fn find_min_span_all_terms_present() {
+        let content = "the quick brown fox jumps";
+        let span = find_min_span(content, &["quick", "fox"]);
+        assert!(span.is_some());
+    }
+
+    #[test]
+    fn find_min_span_missing_term() {
+        let content = "the quick brown fox";
+        let span = find_min_span(content, &["quick", "elephant"]);
+        assert!(span.is_none());
+    }
+
+    #[test]
+    fn find_min_span_adjacent_terms() {
+        let content = "hello world";
+        let span = find_min_span(content, &["hello", "world"]);
+        assert!(span.is_some());
+        // "hello world" → span should be 11 (from 'h' to end of 'world')
+        assert!(span.unwrap() <= 11);
+    }
+}
