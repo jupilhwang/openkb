@@ -30,6 +30,21 @@ impl McpServer {
             return self.search_by_doc_id(doc_id).await;
         }
 
+        // Validate mode param: only bm25/relevance are currently supported
+        if let Some(ref mode) = params.mode {
+            let mode_lower = mode.to_lowercase();
+            if mode_lower != "bm25" && mode_lower != "relevance" {
+                return status(
+                    "ℹ️",
+                    "Unsupported mode",
+                    &format!(
+                        "Only bm25 mode is currently supported for document search. \
+                         Semantic/hybrid modes are planned. Requested: '{mode}'"
+                    ),
+                );
+            }
+        }
+
         let query = params.query.as_deref().unwrap_or("");
         let collection = params.collection.as_deref().unwrap_or("documents");
         let limit = params.limit.unwrap_or(5).clamp(1, 100) as usize;
@@ -125,40 +140,43 @@ impl McpServer {
             );
         }
 
-        let docs = self.state.documents.lock().await;
-        if docs.is_empty() {
-            return status("ℹ️", "No documents", "no documents indexed yet");
-        }
-
         let query_tokens = tokenize(query);
 
-        // Use pre-built BM25 index if ready, otherwise build on-the-fly
-        let results = if self.state.bm25_ready.load(Ordering::Relaxed) {
-            let bm25 = self.state.bm25_index.lock().await;
-            bm25.search(&query_tokens, limit * 3)
-        } else {
-            let bm25 = build_bm25_from_docs(&docs, path_excludes);
-            bm25.search(&query_tokens, limit * 3)
-        };
+        // Collect scored results while holding the lock, then release before formatting
+        let scored: Vec<ScoredDocument> = {
+            let docs = self.state.documents.lock().await;
+            if docs.is_empty() {
+                return status("ℹ️", "No documents", "no documents indexed yet");
+            }
 
-        // Enrich results: apply path filtering, extract snippets
-        let scored: Vec<ScoredDocument> = results
-            .into_iter()
-            .filter_map(|sr| {
-                let doc = docs.get(&sr.id)?;
-                if is_path_excluded(&doc.path, path_excludes) {
-                    return None;
-                }
-                let snippet = extract_query_snippet(&doc.content, query);
-                Some(ScoredDocument {
-                    id: sr.id,
-                    path: doc.path.clone(),
-                    score: sr.score,
-                    snippet,
+            // Use pre-built BM25 index if ready, otherwise build on-the-fly
+            let results = if self.state.bm25_ready.load(Ordering::Relaxed) {
+                let bm25 = self.state.bm25_index.lock().await;
+                bm25.search(&query_tokens, limit * 3)
+            } else {
+                let bm25 = build_bm25_from_docs(&docs, path_excludes);
+                bm25.search(&query_tokens, limit * 3)
+            };
+
+            // Enrich results: apply path filtering, extract snippets
+            results
+                .into_iter()
+                .filter_map(|sr| {
+                    let doc = docs.get(&sr.id)?;
+                    if is_path_excluded(&doc.path, path_excludes) {
+                        return None;
+                    }
+                    let snippet = extract_query_snippet(&doc.content, query);
+                    Some(ScoredDocument {
+                        id: sr.id,
+                        path: doc.path.clone(),
+                        score: sr.score,
+                        snippet,
+                    })
                 })
-            })
-            .take(limit)
-            .collect();
+                .take(limit)
+                .collect()
+        }; // docs lock released here
 
         if scored.is_empty() {
             return status(
@@ -367,14 +385,15 @@ fn extract_query_snippet(content: &str, query: &str) -> String {
 
 /// Format scored document results into markdown output.
 fn format_document_results(results: &[ScoredDocument]) -> String {
-    let mut lines = Vec::with_capacity(results.len() * 4);
+    let mut output = String::with_capacity(results.len() * 150);
     for (i, r) in results.iter().enumerate() {
-        lines.push(format!("### {}. {} (score: {:.4})", i + 1, r.id, r.score));
+        use std::fmt::Write;
+        let _ = writeln!(output, "### {}. {} (score: {:.4})", i + 1, r.id, r.score);
         if !r.path.is_empty() {
-            lines.push(format!("**Path**: {}", r.path));
+            let _ = writeln!(output, "**Path**: {}", r.path);
         }
-        lines.push(format!("> {}", r.snippet.replace('\n', "\n> ")));
-        lines.push(String::new());
+        let _ = writeln!(output, "> {}", r.snippet.replace('\n', "\n> "));
+        output.push('\n');
     }
-    lines.join("\n")
+    output
 }

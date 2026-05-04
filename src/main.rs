@@ -25,11 +25,22 @@ async fn main() -> anyhow::Result<()> {
                 let search_root = index_state.config.search_root.clone();
                 let search_root_display = search_root.display().to_string();
 
-                let docs = tokio::task::spawn_blocking(move || {
+                let start = std::time::Instant::now();
+                let docs = match tokio::task::spawn_blocking(move || {
                     remem::indexer::FileIndexer::new(search_root).index()
                 })
                 .await
-                .unwrap_or_default();
+                {
+                    Ok(docs) => docs,
+                    Err(e) => {
+                        eprintln!("[remem] Boot indexing failed: {e}");
+                        index_state
+                            .indexing_complete
+                            .store(true, Ordering::Release);
+                        // bm25_ready stays false — index is not usable
+                        return;
+                    }
+                };
 
                 let doc_count = docs.len();
 
@@ -49,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
                     .store(true, Ordering::Release);
                 index_state.bm25_ready.store(true, Ordering::Release);
 
-                eprintln!("[remem] Indexed {doc_count} documents from {search_root_display}");
+                eprintln!("[remem] Indexed {doc_count} documents from {search_root_display} in {:?}", start.elapsed());
             });
 
             let server = remem::server::McpServer::new(state);

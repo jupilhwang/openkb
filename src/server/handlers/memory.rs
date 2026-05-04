@@ -559,14 +559,20 @@ impl McpServer {
                 None => return recall_result, // No event store, just return memory recall
             };
 
+            let k = params.k.unwrap_or(10).clamp(1, 100);
+
             let since = params.since.and_then(|s| {
-                DateTime::parse_from_rfc3339(&s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                match DateTime::parse_from_rfc3339(&s) {
+                    Ok(dt) => Some(dt.with_timezone(&chrono::Utc)),
+                    Err(_) => {
+                        eprintln!("[remem] Invalid 'since' datetime (ignored): {s}");
+                        None
+                    }
+                }
             });
 
             let req = ResumeRequest {
-                k: params.k.unwrap_or(10) as usize,
+                k: k as usize,
                 since,
                 tags: params.tags.unwrap_or_default(),
                 query: params.query,

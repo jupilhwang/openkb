@@ -26,6 +26,8 @@ pub struct AppState {
     pub bm25_index: Mutex<BM25Search>,
     pub indexing_complete: AtomicBool,
     pub bm25_ready: AtomicBool,
+    /// Guards against concurrent reindex calls.
+    pub indexing_in_progress: AtomicBool,
     pub project_name: String,
     /// Event log store for ctx_resume, ctx_doctor, ctx_stats.
     pub event_store: Option<Mutex<EventStore>>,
@@ -49,6 +51,7 @@ impl AppState {
             bm25_index: Mutex::new(BM25Search::new()),
             indexing_complete: AtomicBool::new(false),
             bm25_ready: AtomicBool::new(false),
+            indexing_in_progress: AtomicBool::new(false),
             project_name,
             event_store: None,
             handle_store: None,
@@ -75,6 +78,7 @@ impl AppState {
             bm25_index: Mutex::new(BM25Search::new()),
             indexing_complete: AtomicBool::new(false),
             bm25_ready: AtomicBool::new(false),
+            indexing_in_progress: AtomicBool::new(false),
             project_name,
             event_store: Some(Mutex::new(event_store)),
             handle_store: Some(handle_store),

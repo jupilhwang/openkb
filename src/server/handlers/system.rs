@@ -76,16 +76,62 @@ impl McpServer {
             );
         }
 
-        // Index the directory using the canonical path
-        let indexer = FileIndexer::new(canonical.clone());
-        let docs = indexer.index();
+        // Prevent concurrent reindex calls
+        if self
+            .state
+            .indexing_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return status(
+                "⏳",
+                "Indexing",
+                "indexing already in progress, please try again shortly",
+            );
+        }
+
+        // Mark BM25 as stale before reindex
+        self.state.bm25_ready.store(false, Ordering::Release);
+
+        // Index the directory on a blocking thread
+        let canonical_clone = canonical.clone();
+        let start = std::time::Instant::now();
+        let docs = match tokio::task::spawn_blocking(move || {
+            FileIndexer::new(canonical_clone).index()
+        })
+        .await
+        {
+            Ok(docs) => docs,
+            Err(e) => {
+                self.state.indexing_in_progress.store(false, Ordering::Release);
+                eprintln!("[remem] Reindex spawn_blocking failed: {e}");
+                return status("❌", "Error", "indexing task failed unexpectedly");
+            }
+        };
+
         let doc_count = docs.len();
 
-        // Store documents
-        let mut doc_map = self.state.documents.lock().await;
-        for doc in docs {
-            doc_map.insert(doc.id.clone(), doc);
+        // Store documents and rebuild BM25 index
+        {
+            let mut doc_map = self.state.documents.lock().await;
+            for doc in &docs {
+                doc_map.insert(doc.id.clone(), doc.clone());
+            }
+
+            // Rebuild BM25 index from all current documents
+            let mut bm25 = self.state.bm25_index.lock().await;
+            *bm25 = crate::bm25::BM25Search::new();
+            for (id, doc) in doc_map.iter() {
+                let tokens = crate::tokenizer::tokenize(&doc.content);
+                bm25.add_document(id, &tokens);
+            }
         }
+
+        // Invariant: bm25_ready=true iff bm25_index reflects current documents
+        self.state.bm25_ready.store(true, Ordering::Release);
+        self.state.indexing_in_progress.store(false, Ordering::Release);
+
+        eprintln!("[remem] Reindexed {} documents in {:?}", doc_count, start.elapsed());
 
         status(
             "✅",
