@@ -96,7 +96,10 @@ pub struct MemoryParams {
     #[schemars(description = "Include archived blocks")]
     pub include_archived: Option<bool>,
     /// Related block references.
-    #[schemars(description = "Related block references")]
+    #[schemars(
+        description = "Related block references",
+        schema_with = "schema_overrides::related_to_schema"
+    )]
     pub related_to: Option<Vec<serde_json::Value>>,
     /// Memory type classification.
     #[schemars(description = "Memory type")]
@@ -141,7 +144,10 @@ pub struct SystemParams {
     #[schemars(description = "Project name")]
     pub project: Option<String>,
     /// JSON source for compress action. Merged from ctx_meta.
-    #[schemars(description = "JSON source value (for compress action)")]
+    #[schemars(
+        description = "JSON source value (for compress action)",
+        schema_with = "schema_overrides::any_value_schema"
+    )]
     pub source: Option<serde_json::Value>,
     /// Max chars for compress summary (default 120). Merged from ctx_meta.
     #[schemars(description = "Max chars for summary (compress action, default 120)")]
@@ -168,4 +174,78 @@ pub struct CtxFetchParams {
     /// Execution artifact handle in `sha256:<64-hex>` format.
     #[schemars(description = "Execution artifact handle: sha256:<64 lowercase hex chars>")]
     pub handle: String,
+}
+
+/// Custom schema generators for OpenAI-compatible schemas.
+///
+/// `serde_json::Value` generates `true` (boolean schema) via schemars, which
+/// OpenAI's function-calling API rejects with errors like
+/// `array schema items is not an object`. These overrides produce proper
+/// object schemas instead.
+mod schema_overrides {
+    use rmcp::schemars::r#gen::SchemaGenerator;
+    use rmcp::schemars::schema::{
+        ArrayValidation, InstanceType, Schema, SchemaObject, SingleOrVec,
+    };
+
+    /// Schema for `Option<Vec<serde_json::Value>>` — produces
+    /// `{"type": ["array", "null"], "items": {"type": "object"}}`.
+    pub fn related_to_schema(_gen: &mut SchemaGenerator) -> Schema {
+        let item_schema = Schema::Object(SchemaObject {
+            instance_type: Some(SingleOrVec::Single(Box::new(InstanceType::Object))),
+            ..Default::default()
+        });
+        Schema::Object(SchemaObject {
+            instance_type: Some(SingleOrVec::Vec(vec![
+                InstanceType::Array,
+                InstanceType::Null,
+            ])),
+            array: Some(Box::new(ArrayValidation {
+                items: Some(SingleOrVec::Single(Box::new(item_schema))),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    }
+
+    /// Schema for `Option<serde_json::Value>` — produces `{}` (any type), as
+    /// an object schema rather than the boolean schema `true` that OpenAI
+    /// rejects in nested positions.
+    pub fn any_value_schema(_gen: &mut SchemaGenerator) -> Schema {
+        Schema::Object(SchemaObject::default())
+    }
+}
+
+#[cfg(test)]
+mod schema_overrides_tests {
+    use super::{MemoryParams, SystemParams};
+    use rmcp::schemars::schema_for;
+
+    #[test]
+    fn related_to_items_is_object_not_boolean() {
+        let schema = schema_for!(MemoryParams);
+        let v = serde_json::to_value(&schema).expect("serialize schema");
+        let related = &v["properties"]["related_to"];
+        // Must be array|null with object items
+        assert_eq!(related["type"], serde_json::json!(["array", "null"]));
+        assert!(
+            related["items"].is_object(),
+            "items must be an object schema, got: {}",
+            related["items"]
+        );
+        assert_eq!(related["items"]["type"], "object");
+    }
+
+    #[test]
+    fn source_is_object_not_boolean() {
+        let schema = schema_for!(SystemParams);
+        let v = serde_json::to_value(&schema).expect("serialize schema");
+        let source = &v["properties"]["source"];
+        // Must be an object schema (possibly empty `{}`), not a boolean `true`.
+        assert!(
+            source.is_object(),
+            "source schema must be an object, got: {}",
+            source
+        );
+    }
 }
