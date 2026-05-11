@@ -1,10 +1,12 @@
-//! G3 iteration 2 hardening tests (F1–F4).
+//! G3 iteration 2 hardening tests (F1–F4) + G1b env isolation (R1+R2).
 //!
 //! Covers:
 //! * F1 — `RLIMIT_AS = 256 MiB` applied on Linux (cfg-gated).
 //! * F2 — stdout capture bounded at 1 MiB per stream.
 //! * F3 — timeout kills the full descendant process group (Unix).
 //! * F4 — `timeout_ms ∈ 1..=MAX_TIMEOUT_MS` validated (`0` + `u64::MAX`).
+//! * R1+R2 — sandbox does not inherit arbitrary parent env;
+//!   PATH/LANG/TERM/HOME allowlist only.
 
 use serde_json::Value;
 
@@ -12,6 +14,27 @@ use super::{
     ctx_execute, req_raw, test_origin, ExecuteError, HandleStore, InMemoryHandleStore, PayloadMode,
     ScriptLang,
 };
+
+/// RAII helper: sets a process-global env var on `set` and unconditionally
+/// removes it on drop (including on panic). Pairs with `#[serial]` to keep
+/// concurrent tests from observing each other's mutations under
+/// `cargo test`'s default multi-thread runner.
+struct EnvGuard {
+    key: &'static str,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        std::env::set_var(key, value);
+        Self { key }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(self.key);
+    }
+}
 
 /// F4: handler must reject `timeout_ms = 0` with `InvalidRequest`.
 #[test]
@@ -148,5 +171,70 @@ fn test_ctx_execute_timeout_kills_process_group() {
     assert_eq!(
         rc, -1,
         "bg sleep pid {bgpid} must be dead (libc::kill returned {rc}); pgroup not killed"
+    );
+}
+
+/// R1 + R2: parent env must NOT leak into the sandboxed child, and PATH must
+/// equal the sandbox allowlist (darwin-compatible — includes
+/// `/opt/homebrew/bin`). Pre-fix, `Command::new("sh")` inherits the parent's
+/// full environment; this test asserts a sentinel never appears in child
+/// stdout and the canonical `SANDBOX_PATH` is exported.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn sandbox_does_not_inherit_arbitrary_parent_env() {
+    // Sentinel chosen to be unmistakable + scoped to this test.
+    const LEAK_KEY: &str = "SANDBOX_TEST_LEAK_VAR_R1R2";
+    const LEAK_VAL: &str = "secret_should_not_appear_in_child";
+    const EXPECTED_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+
+    // RAII: removes LEAK_KEY on drop even if an assertion below panics.
+    let _guard = EnvGuard::set(LEAK_KEY, LEAK_VAL);
+
+    let store = InMemoryHandleStore::new();
+    // `env` is at /usr/bin/env on darwin/linux — present via the allowlisted
+    // PATH the implementation must inject.
+    let req = req_raw(ScriptLang::Bash, "env", 5_000);
+    let res = ctx_execute(req, &store, test_origin()).expect("sandbox env probe must succeed");
+
+    // Resolve the captured stdout regardless of inline vs handle envelope.
+    let stdout = match res.envelope.payload.mode {
+        PayloadMode::Inline => res
+            .envelope
+            .payload
+            .data
+            .as_ref()
+            .and_then(|v| v.get("stdout"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        PayloadMode::Handle => {
+            let doc_id = res
+                .envelope
+                .payload
+                .doc_id
+                .as_ref()
+                .expect("handle doc_id");
+            let fetched = store.fetch(doc_id).expect("fetch ok").expect("resolvable");
+            fetched
+                .get("stdout")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+
+    assert!(
+        !stdout.contains(LEAK_VAL),
+        "parent env leaked into sandbox child (found {LEAK_VAL:?}); stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(LEAK_KEY),
+        "parent env leaked into sandbox child (found {LEAK_KEY:?}); stdout:\n{stdout}"
+    );
+    let path_line = format!("PATH={EXPECTED_PATH}");
+    assert!(
+        stdout.lines().any(|l| l == path_line),
+        "sandbox PATH not allowlisted; expected line {path_line:?}; stdout:\n{stdout}"
     );
 }

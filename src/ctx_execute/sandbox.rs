@@ -1,8 +1,18 @@
 //! Process-level sandbox for [`ctx_execute`](super::handler::ctx_execute).
 //!
-//! Phase 5b: spawn `sh -c …` / `python3 -c …`, enforce wall-clock timeout,
-//! cap address space at 256 MiB on Linux via `setrlimit(RLIMIT_AS, …)`, and
-//! capture stdout/stderr separately with a 1 MiB per-stream cap.
+//! Phase 5b: spawn `/bin/sh -c …` / `/usr/bin/env python3 -c …`, enforce
+//! wall-clock timeout, cap address space at 256 MiB on Linux via
+//! `setrlimit(RLIMIT_AS, …)`, and capture stdout/stderr separately with a
+//! 1 MiB per-stream cap.
+//!
+//! **Interpreter resolution (R1)**: shells and interpreters are launched via
+//! common fixed paths on Darwin/Linux runners (`/bin/sh`, `/usr/bin/env`)
+//! so a poisoned `$PATH` cannot hijack the interpreter itself before
+//! `env_clear()` sanitizes the child env.
+//!
+//! **Env isolation (R2)**: `Command::env_clear()` strips every inherited
+//! variable; only `PATH` (allowlisted via [`SANDBOX_PATH`]), `LANG=C.UTF-8`,
+//! `TERM=dumb`, and `HOME` (if set on the parent) are re-exported.
 //!
 //! **Memory cap platform note**: the 256 MiB cap is applied on Linux only.
 //! macOS `RLIMIT_AS` is the alias `RLIMIT_RSS` and the Darwin kernel refuses
@@ -31,6 +41,12 @@ const MAX_CAPTURE_BYTES: usize = 1 << 20; // 1 MiB
 /// (see module docs for macOS rationale).
 #[cfg(target_os = "linux")]
 const MEMORY_CAP_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+/// Minimal `PATH` exposed to the sandboxed child.
+///
+/// This is process/env isolation, not a strict binary allowlist —
+/// any binary in these system directories remains reachable. Includes
+/// `/opt/homebrew/bin` for Apple Silicon Homebrew compatibility (Q2.A).
+const SANDBOX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 
 /// Captured outcome of a *completed* sandbox run. Timeout surfaces as
 /// [`ExecuteError::Timeout`], not a zero-code outcome.
@@ -66,18 +82,32 @@ pub fn run_sandboxed(
 }
 
 fn build_command(lang: ScriptLang, script: &str) -> Command {
-    match lang {
+    let mut c = match lang {
+        // R1: common fixed path on Darwin/Linux runners.
         ScriptLang::Bash => {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(script);
-            c
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(script);
+            cmd
         }
+        // R1: common fixed path on Darwin/Linux runners.
         ScriptLang::Python => {
-            let mut c = Command::new("python3");
-            c.arg("-c").arg(script);
-            c
+            let mut cmd = Command::new("/usr/bin/env");
+            cmd.arg("python3").arg("-c").arg(script);
+            cmd
         }
+    };
+
+    // R2: sanitize child environment — clear inherited env, then re-add
+    // only the minimal allowlist needed for correct operation.
+    c.env_clear();
+    c.env("PATH", SANDBOX_PATH);
+    c.env("LANG", "C.UTF-8");
+    c.env("TERM", "dumb");
+    if let Ok(home) = std::env::var("HOME") {
+        c.env("HOME", home);
     }
+
+    c
 }
 
 /// Pre-`execve` child hardening on Unix:
