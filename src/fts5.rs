@@ -52,6 +52,9 @@ impl FTS5Search {
     /// Creates the metadata table, trigram FTS5 table (with unicode61 fallback),
     /// and porter-stemmed FTS5 table.
     pub fn init_tables(&mut self, conn: &Connection) -> Result<()> {
+        // Wait on contended locks (SQLITE_BUSY) rather than relying on the
+        // caller / rusqlite default — mirrors EventStore::open.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
 
         // Metadata table

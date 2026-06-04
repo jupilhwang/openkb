@@ -68,6 +68,9 @@ impl MemoryBlockStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
+        // Wait on contended locks (SQLITE_BUSY) rather than relying on
+        // rusqlite's implicit 5s default — mirrors EventStore::open.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Self {
             conn,
             max_entries: MEMORY_MAX_ENTRIES_DEFAULT,
@@ -141,6 +144,30 @@ mod tests {
             content: content.to_string(),
             ..Default::default()
         }
+    }
+
+    // -- Connection configuration --
+
+    #[test]
+    fn new_sets_busy_timeout_to_5000ms() {
+        // Regression guard: a file-backed MemoryBlockStore connection must
+        // wait on contended locks (5s) rather than failing immediately with
+        // SQLITE_BUSY. rusqlite sets this 5s default today and new() also sets
+        // it explicitly; this test fails if either guarantee regresses (e.g. a
+        // SQLite binding swap or an explicit busy_timeout(0)).
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("memory.sqlite");
+        let store = MemoryBlockStore::new(&db_path).expect("file-backed store");
+
+        let timeout_ms: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .expect("query busy_timeout");
+
+        assert_eq!(
+            timeout_ms, 5000,
+            "busy_timeout must be 5000ms, got {timeout_ms}"
+        );
     }
 
     // -- CRUD tests --
