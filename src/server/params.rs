@@ -4,6 +4,44 @@
 
 use rmcp::schemars;
 
+/// Custom deserialization for fields that should be strings but may arrive as
+/// objects from MCP clients. Extracts a string from common keys, or falls back
+/// to the JSON representation.
+mod coerce {
+    use serde::{Deserialize, Deserializer};
+    use serde_json::Value;
+
+    /// Deserialize a field that should be a string.
+    /// Accepts: string (direct), object (extracts from common keys), or null/missing.
+    pub fn string_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let val = Option::<Value>::deserialize(deserializer)?;
+
+        match val {
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(Value::Object(map)) => {
+                // Try common key names to extract the string value
+                for key in &[
+                    "filePath", "name", "path", "value", "label", "trigger", "project",
+                ] {
+                    if let Some(Value::String(s)) = map.get(*key) {
+                        return Ok(Some(s.clone()));
+                    }
+                }
+                // Serialize the object as a string representation
+                Ok(Some(serde_json::to_string(&map).unwrap_or_default()))
+            }
+            Some(Value::Number(n)) => Ok(Some(n.to_string())),
+            Some(Value::Bool(b)) => Ok(Some(b.to_string())),
+            Some(Value::Array(a)) => Ok(Some(serde_json::to_string(&a).unwrap_or_default())),
+            None => Ok(None),
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Parameters for the `search` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SearchParams {
@@ -61,6 +99,7 @@ pub struct MemoryParams {
     pub scope: Option<String>,
     /// Project name.
     #[schemars(description = "Project name")]
+    #[serde(default, deserialize_with = "coerce::string_or_none")]
     pub project: Option<String>,
     /// Block description.
     #[schemars(description = "Block description")]
@@ -114,6 +153,7 @@ pub struct MemoryParams {
     #[schemars(
         description = "Recall trigger: session_start, before_task, before_delegate, on_failure"
     )]
+    #[serde(default, deserialize_with = "coerce::string_or_none")]
     pub trigger: Option<String>,
     /// Title (deprecated, kept for backwards compat).
     #[schemars(description = "Title (deprecated)")]
@@ -213,6 +253,56 @@ mod schema_overrides {
     /// rejects in nested positions.
     pub fn any_value_schema(_gen: &mut SchemaGenerator) -> Schema {
         Schema::Object(SchemaObject::default())
+    }
+}
+
+#[cfg(test)]
+mod coerce_tests {
+    use super::MemoryParams;
+
+    #[test]
+    fn trigger_as_string_deserializes() {
+        let json = r#"{"action": "recall", "trigger": "session_start"}"#;
+        let params: MemoryParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.trigger.as_deref(), Some("session_start"));
+    }
+
+    #[test]
+    fn trigger_as_object_extracts_file_path() {
+        let json = r#"{"action": "recall", "trigger": {"filePath": "/Users/jhwang/.config/opencode"}}"#;
+        let params: MemoryParams = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            params.trigger.as_deref(),
+            Some("/Users/jhwang/.config/opencode")
+        );
+    }
+
+    #[test]
+    fn trigger_as_null_is_none() {
+        let json = r#"{"action": "recall", "trigger": null}"#;
+        let params: MemoryParams = serde_json::from_str(json).unwrap();
+        assert!(params.trigger.is_none());
+    }
+
+    #[test]
+    fn trigger_missing_is_none() {
+        let json = r#"{"action": "recall"}"#;
+        let params: MemoryParams = serde_json::from_str(json).unwrap();
+        assert!(params.trigger.is_none());
+    }
+
+    #[test]
+    fn project_as_object_extracts_name() {
+        let json = r#"{"action": "set", "project": {"name": "my-project"}}"#;
+        let params: MemoryParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.project.as_deref(), Some("my-project"));
+    }
+
+    #[test]
+    fn project_as_string_deserializes() {
+        let json = r#"{"action": "set", "project": "my-project"}"#;
+        let params: MemoryParams = serde_json::from_str(json).unwrap();
+        assert_eq!(params.project.as_deref(), Some("my-project"));
     }
 }
 
