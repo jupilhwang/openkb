@@ -12,6 +12,7 @@ use chrono::Utc;
 use rusqlite::params;
 
 use crate::error::{RememError, Result};
+use crate::types::{AUTO_PROMOTE_MIN_AGE_DAYS, AUTO_PROMOTE_MIN_FREQUENCY, AUTO_PROMOTE_MIN_IMPORTANCE};
 
 use super::helpers::{extract_label_prefix, row_to_block, similarity_ratio};
 use super::types::{ConsolidationResult, ListFilters, MemoryBlock};
@@ -193,5 +194,371 @@ impl MemoryBlockStore {
         }
 
         Ok(purged)
+    }
+
+    // -----------------------------------------------------------------------
+    // Auto-promote
+    // -----------------------------------------------------------------------
+
+    /// Auto-promote candidate blocks that meet 2 of 3 criteria:
+    ///   - importance >= AUTO_PROMOTE_MIN_IMPORTANCE
+    ///   - frequency >= AUTO_PROMOTE_MIN_FREQUENCY
+    ///   - age >= AUTO_PROMOTE_MIN_AGE_DAYS
+    ///
+    /// If `dry_run` is true, evaluates but does not save promoted blocks.
+    /// Returns an `AutoPromoteResult` with counts and which criteria were used.
+    pub fn auto_promote(&self, dry_run: bool) -> Result<AutoPromoteResult> {
+        let candidates = self.list_blocks(&ListFilters {
+            include_archived: false,
+            include_event_logs: true,
+            ..Default::default()
+        })?;
+
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|b| b.durability == "candidate")
+            .collect();
+
+        let total_candidates = candidates.len();
+        let mut promoted_count = 0;
+        let mut criteria_used_set: Vec<String> = Vec::new();
+
+        for block in &candidates {
+            let meets_importance = block.importance >= AUTO_PROMOTE_MIN_IMPORTANCE;
+            let meets_frequency = block.frequency >= AUTO_PROMOTE_MIN_FREQUENCY;
+
+            // Age check: use created_at (when block was created; updated_at is
+            // always overwritten to now by set_block).
+            let meets_age = block
+                .created_at
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| {
+                    let age = Utc::now() - dt.with_timezone(&Utc);
+                    age >= chrono::Duration::days(AUTO_PROMOTE_MIN_AGE_DAYS)
+                })
+                .unwrap_or(false);
+
+            let criteria_met = [meets_importance, meets_frequency, meets_age];
+            let count = criteria_met.iter().filter(|&&x| x).count();
+
+            if count >= 2 {
+                if meets_importance && !criteria_used_set.contains(&"importance".to_string()) {
+                    criteria_used_set.push("importance".to_string());
+                }
+                if meets_frequency && !criteria_used_set.contains(&"frequency".to_string()) {
+                    criteria_used_set.push("frequency".to_string());
+                }
+                if meets_age && !criteria_used_set.contains(&"age".to_string()) {
+                    criteria_used_set.push("age".to_string());
+                }
+
+                if !dry_run {
+                    let mut promoted = block.clone();
+                    promoted.durability = "durable".to_string();
+                    self.set_block(&promoted)?;
+                }
+                promoted_count += 1;
+            }
+        }
+
+        Ok(AutoPromoteResult {
+            promoted_count,
+            total_candidates,
+            criteria_used: criteria_used_set,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-promote result type
+// ---------------------------------------------------------------------------
+
+/// Result of an auto-promote operation.
+#[derive(Debug)]
+pub struct AutoPromoteResult {
+    /// Number of blocks promoted from candidate → durable.
+    pub promoted_count: usize,
+    /// Total number of candidate blocks evaluated.
+    pub total_candidates: usize,
+    /// Which criteria triggered promotions (e.g. ["importance", "frequency"]).
+    pub criteria_used: Vec<String>,
+}
+
+#[cfg(test)]
+mod auto_promote_tests {
+    use super::*;
+    use crate::memory_blocks::MemoryBlockStore;
+
+    fn test_store() -> MemoryBlockStore {
+        MemoryBlockStore::in_memory().expect("in-memory store should work")
+    }
+
+    #[test]
+    fn auto_promote_empty_store_returns_zero() {
+        let store = test_store();
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 0);
+        assert_eq!(result.total_candidates, 0);
+    }
+
+    #[test]
+    fn auto_promote_promotes_block_meeting_all_three_criteria() {
+        let store = test_store();
+        let old_time = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let block = MemoryBlock {
+            label: "test_high_importance".to_string(),
+            content: "important content".to_string(),
+            importance: 0.9,
+            frequency: 5,
+            durability: "candidate".to_string(),
+            created_at: Some(old_time),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 1);
+        assert_eq!(result.total_candidates, 1);
+        assert!(result.criteria_used.contains(&"importance".to_string()));
+        assert!(result.criteria_used.contains(&"frequency".to_string()));
+        assert!(result.criteria_used.contains(&"age".to_string()));
+
+        let promoted = store.get_block("test_high_importance").unwrap().unwrap();
+        assert_eq!(promoted.durability, "durable");
+    }
+
+    #[test]
+    fn auto_promote_promotes_block_meeting_importance_and_frequency() {
+        let store = test_store();
+        let block = MemoryBlock {
+            label: "test_imp_freq".to_string(),
+            content: "content".to_string(),
+            importance: 0.85,
+            frequency: 4,
+            durability: "candidate".to_string(),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 1);
+        assert!(result.criteria_used.contains(&"importance".to_string()));
+        assert!(result.criteria_used.contains(&"frequency".to_string()));
+    }
+
+    #[test]
+    fn auto_promote_promotes_block_meeting_importance_and_age() {
+        let store = test_store();
+        let old_time = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let block = MemoryBlock {
+            label: "test_imp_age".to_string(),
+            content: "content".to_string(),
+            importance: 0.9,
+            frequency: 1,
+            durability: "candidate".to_string(),
+            created_at: Some(old_time),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 1);
+        assert!(result.criteria_used.contains(&"importance".to_string()));
+        assert!(result.criteria_used.contains(&"age".to_string()));
+    }
+
+    #[test]
+    fn auto_promote_promotes_block_meeting_frequency_and_age() {
+        let store = test_store();
+        let old_time = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let block = MemoryBlock {
+            label: "test_freq_age".to_string(),
+            content: "content".to_string(),
+            importance: 0.5,
+            frequency: 5,
+            durability: "candidate".to_string(),
+            created_at: Some(old_time),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 1);
+        assert!(result.criteria_used.contains(&"frequency".to_string()));
+        assert!(result.criteria_used.contains(&"age".to_string()));
+    }
+
+    #[test]
+    fn auto_promote_does_not_promote_meeting_only_one_criterion() {
+        let store = test_store();
+        let block = MemoryBlock {
+            label: "test_one_criterion".to_string(),
+            content: "content".to_string(),
+            importance: 0.9,
+            frequency: 1,
+            durability: "candidate".to_string(),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 0);
+        assert_eq!(result.total_candidates, 1);
+
+        let block = store.get_block("test_one_criterion").unwrap().unwrap();
+        assert_eq!(block.durability, "candidate");
+    }
+
+    #[test]
+    fn auto_promote_does_not_promote_meeting_zero_criteria() {
+        let store = test_store();
+        let block = MemoryBlock {
+            label: "test_zero".to_string(),
+            content: "content".to_string(),
+            importance: 0.3,
+            frequency: 1,
+            durability: "candidate".to_string(),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 0);
+    }
+
+    #[test]
+    fn auto_promote_dry_run_does_not_save() {
+        let store = test_store();
+        let old_time = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let block = MemoryBlock {
+            label: "test_dry_run".to_string(),
+            content: "content".to_string(),
+            importance: 0.9,
+            frequency: 5,
+            durability: "candidate".to_string(),
+            created_at: Some(old_time),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(true).unwrap();
+        assert_eq!(result.promoted_count, 1);
+
+        let block = store.get_block("test_dry_run").unwrap().unwrap();
+        assert_eq!(block.durability, "candidate", "dry_run should not save");
+    }
+
+    #[test]
+    fn auto_promote_skips_already_durable_blocks() {
+        let store = test_store();
+        let old_time = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let block = MemoryBlock {
+            label: "test_already_durable".to_string(),
+            content: "content".to_string(),
+            importance: 0.9,
+            frequency: 5,
+            durability: "durable".to_string(),
+            created_at: Some(old_time),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 0);
+        assert_eq!(result.total_candidates, 0);
+    }
+
+    #[test]
+    fn auto_promote_skips_transient_blocks() {
+        let store = test_store();
+        let block = MemoryBlock {
+            label: "test_transient".to_string(),
+            content: "content".to_string(),
+            importance: 0.9,
+            frequency: 5,
+            durability: "transient".to_string(),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 0);
+        assert_eq!(result.total_candidates, 0);
+    }
+
+    #[test]
+    fn auto_promote_uses_created_at_fallback_for_age() {
+        let store = test_store();
+        let old_time = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let block = MemoryBlock {
+            label: "test_created_fallback".to_string(),
+            content: "content".to_string(),
+            importance: 0.9,
+            frequency: 1,
+            durability: "candidate".to_string(),
+            created_at: Some(old_time),
+            updated_at: None,
+            ..MemoryBlock::default()
+        };
+        store.set_block(&block).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.promoted_count, 1);
+        assert!(result.criteria_used.contains(&"age".to_string()));
+    }
+
+    #[test]
+    fn auto_promote_mixed_candidates_only_promotes_qualifying() {
+        let store = test_store();
+
+        let good = MemoryBlock {
+            label: "good_candidate".to_string(),
+            content: "content".to_string(),
+            importance: 0.85,
+            frequency: 4,
+            durability: "candidate".to_string(),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&good).unwrap();
+
+        let weak = MemoryBlock {
+            label: "weak_candidate".to_string(),
+            content: "content".to_string(),
+            importance: 0.9,
+            frequency: 1,
+            durability: "candidate".to_string(),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&weak).unwrap();
+
+        let old_time = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let old = MemoryBlock {
+            label: "old_candidate".to_string(),
+            content: "content".to_string(),
+            importance: 0.4,
+            frequency: 5,
+            durability: "candidate".to_string(),
+            created_at: Some(old_time),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&old).unwrap();
+
+        let result = store.auto_promote(false).unwrap();
+        assert_eq!(result.total_candidates, 3);
+        assert_eq!(result.promoted_count, 2);
+
+        assert_eq!(
+            store.get_block("good_candidate").unwrap().unwrap().durability,
+            "durable"
+        );
+        assert_eq!(
+            store.get_block("weak_candidate").unwrap().unwrap().durability,
+            "candidate"
+        );
+        assert_eq!(
+            store.get_block("old_candidate").unwrap().unwrap().durability,
+            "durable"
+        );
     }
 }

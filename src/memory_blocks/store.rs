@@ -83,9 +83,22 @@ impl MemoryBlockStore {
         let created_at = existing
             .as_ref()
             .and_then(|e| e.created_at.clone())
+            .or_else(|| block.created_at.clone())
             .unwrap_or_else(|| now.clone());
 
-        let frequency = existing.as_ref().map(|e| e.frequency).unwrap_or(0);
+        // Preserve updated_at from input for new blocks (allows setting historical dates);
+        // for existing blocks, always update to now.
+        let updated_at = if existing.is_some() {
+            now.clone()
+        } else {
+            block.updated_at.clone().unwrap_or_else(|| now.clone())
+        };
+
+        let frequency = if let Some(ref ex) = existing {
+            ex.frequency
+        } else {
+            block.frequency
+        };
         let last_accessed = existing.as_ref().and_then(|e| e.last_accessed.clone());
         let archived = existing.as_ref().map(|e| e.archived).unwrap_or(false);
 
@@ -113,7 +126,7 @@ impl MemoryBlockStore {
                 block.limit,
                 block.read_only as i32,
                 created_at,
-                now,
+                updated_at,
                 importance,
                 frequency,
                 last_accessed,

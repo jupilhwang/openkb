@@ -41,6 +41,8 @@ pub use types::{
     RelatedBlock,
 };
 
+pub use consolidation::AutoPromoteResult;
+
 // Re-export helpers for testing
 #[cfg(test)]
 pub(crate) use helpers::{
@@ -859,6 +861,70 @@ mod tests {
     fn extract_wiki_links_empty_content() {
         let links = extract_wiki_links("");
         assert!(links.is_empty());
+    }
+
+    // -- External reference syntax (#42, #PRD/xxx, #Arch/xxx) --
+
+    #[test]
+    fn extract_wiki_links_issue_ref() {
+        let links = extract_wiki_links("Fixed in #42");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/Issue/42");
+        assert_eq!(links[0].1, "references");
+    }
+
+    #[test]
+    fn extract_wiki_links_prd_ref() {
+        let links = extract_wiki_links("Per #PRD/feature-auth");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/PRD/feature-auth");
+        assert_eq!(links[0].1, "references");
+    }
+
+    #[test]
+    fn extract_wiki_links_arch_ref() {
+        let links = extract_wiki_links("See #Arch/auth-system");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/Architecture/auth-system");
+        assert_eq!(links[0].1, "references");
+    }
+
+    #[test]
+    fn extract_wiki_links_mixed_syntax() {
+        let links = extract_wiki_links("See [[MyPage]] and #42 and #PRD/doc");
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].0, "Wiki/MyPage");
+        assert_eq!(links[1].0, "Wiki/Issue/42");
+        assert_eq!(links[2].0, "Wiki/PRD/doc");
+    }
+
+    #[test]
+    fn extract_wiki_links_multiple_issues() {
+        let links = extract_wiki_links("Fixes #10 and #20");
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].0, "Wiki/Issue/10");
+        assert_eq!(links[1].0, "Wiki/Issue/20");
+    }
+
+    #[test]
+    fn extract_wiki_links_markdown_header_not_matched() {
+        // # Heading should NOT be parsed as an issue reference
+        let links = extract_wiki_links("# Heading\nJust text");
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn extract_wiki_links_issue_at_line_start() {
+        let links = extract_wiki_links("#42 is the fix");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/Issue/42");
+    }
+
+    #[test]
+    fn extract_wiki_links_prd_underscore_name() {
+        let links = extract_wiki_links("#PRD/my_feature_v2");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/PRD/my_feature_v2");
     }
 
     // -- WikiLink integration in set_block --

@@ -86,7 +86,7 @@ impl McpServer {
 
     #[tool(
         name = "memory",
-        description = "Unified memory block operations: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote.\n\nNote: 'log' action has been removed — use 'set' with tags=['event-log'] instead.\n\nFor recall action: optionally pass k (top-K events, 1-100) and since (RFC3339 timestamp) to include event store data."
+        description = "Unified memory block operations: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote, auto-promote.\n\nNote: 'log' action has been removed — use 'set' with tags=['event-log'] instead.\n\nFor recall action: optionally pass k (top-K events, 1-100) and since (RFC3339 timestamp) to include event store data."
     )]
     async fn memory(&self, #[tool(aggr)] params: MemoryParams) -> String {
         self.handle_memory(params).await
@@ -216,6 +216,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(result.contains("✅"), "Expected success, got: {result}");
@@ -249,6 +250,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(result.contains("hello world"), "Expected content, got: {result}");
@@ -288,6 +290,7 @@ mod tests {
             body: None,
             k: None,
             since: None,
+                dry_run: None,
         };
         server.handle_memory(set_params).await;
 
@@ -318,6 +321,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(result.contains("✅"), "Expected success, got: {result}");
@@ -351,6 +355,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(result.contains("not found"), "Expected not found, got: {result}");
@@ -489,6 +494,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(
@@ -531,6 +537,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(result.contains("Removed"), "Expected removed, got: {result}");
@@ -571,6 +578,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(
@@ -613,6 +621,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(
@@ -739,6 +748,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(
@@ -782,6 +792,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(
@@ -826,6 +837,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
 
@@ -857,6 +869,7 @@ mod tests {
                 body: None,
                 k: None,
                 since: None,
+                dry_run: None,
             })
             .await;
         assert!(
@@ -980,6 +993,7 @@ mod tests {
                     body: None,
                     k: None,
                     since: None,
+                dry_run: None,
                 })
                 .await;
         }

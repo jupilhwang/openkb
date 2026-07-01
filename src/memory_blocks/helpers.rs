@@ -54,8 +54,13 @@ pub(crate) fn extract_label_prefix(label: &str) -> Option<String> {
 
 /// Extract WikiLinks (`[[PageName]]` or `[[PageName|DisplayText]]`) from content.
 ///
+/// Also parses external reference syntax:
+/// - `#<number>` → `Wiki/Issue/<number>`
+/// - `#PRD/<name>` → `Wiki/PRD/<name>`
+/// - `#Arch/<name>` → `Wiki/Architecture/<name>`
+///
 /// Handles nested brackets by extracting only the outermost link.
-/// Returns a list of `(full_label, relation)` pairs where full_label is `Wiki/PageName`.
+/// Returns a list of `(full_label, relation)` pairs where full_label is `Wiki/...`.
 /// Empty brackets `[[]]` and content without any links return an empty vec.
 pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
     if content.is_empty() {
@@ -67,6 +72,7 @@ pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
     let len = bytes.len();
     let mut i = 0;
 
+    // Pass 1: [[WikiLink]] syntax
     while i + 1 < len {
         if bytes[i] == b'[' && bytes[i + 1] == b'[' {
             let inner_start = i + 2;
@@ -105,6 +111,111 @@ pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
         } else {
             i += 1;
         }
+    }
+
+    // Pass 2: External reference syntax (#42, #PRD/xxx, #Arch/xxx)
+    //
+    // We scan byte-by-byte to find `#` preceded by whitespace or at position 0.
+    // After `#`, we check for:
+    //   - digits only → issue reference
+    //   - "PRD/" prefix → PRD reference
+    //   - "Arch/" prefix → Architecture reference
+    //
+    // This avoids matching markdown headers (`# Heading`) because those have
+    // a space after `#`, which our digit/prefix checks reject.
+    let content_bytes = content.as_bytes();
+    let content_len = content_bytes.len();
+    let mut pos = 0;
+
+    while pos < content_len {
+        if content_bytes[pos] == b'#' {
+            // Check that # is preceded by whitespace or is at position 0
+            let at_start = pos == 0;
+            let preceded_by_space = pos > 0
+                && (content_bytes[pos - 1] == b' '
+                    || content_bytes[pos - 1] == b'\n'
+                    || content_bytes[pos - 1] == b'\t'
+                    || content_bytes[pos - 1] == b'\r');
+
+            if at_start || preceded_by_space {
+                let after = pos + 1;
+                if after < content_len {
+                    // Try #Arch/ first (longest prefix wins)
+                    if after + 5 <= content_len
+                        && &content_bytes[after..after + 5] == b"Arch/"
+                    {
+                        let name_start = after + 5;
+                        let mut name_end = name_start;
+                        while name_end < content_len
+                            && (content_bytes[name_end].is_ascii_alphanumeric()
+                                || content_bytes[name_end] == b'_'
+                                || content_bytes[name_end] == b'-')
+                        {
+                            name_end += 1;
+                        }
+                        if name_end > name_start {
+                            let name = &content[name_start..name_end];
+                            results.push((
+                                format!("Wiki/Architecture/{name}"),
+                                "references".to_string(),
+                            ));
+                        }
+                        pos = if name_end > name_start {
+                            name_end
+                        } else {
+                            after
+                        };
+                        continue;
+                    }
+
+                    // Try #PRD/ next
+                    if after + 4 <= content_len
+                        && &content_bytes[after..after + 4] == b"PRD/"
+                    {
+                        let name_start = after + 4;
+                        let mut name_end = name_start;
+                        while name_end < content_len
+                            && (content_bytes[name_end].is_ascii_alphanumeric()
+                                || content_bytes[name_end] == b'_'
+                                || content_bytes[name_end] == b'-')
+                        {
+                            name_end += 1;
+                        }
+                        if name_end > name_start {
+                            let name = &content[name_start..name_end];
+                            results.push((
+                                format!("Wiki/PRD/{name}"),
+                                "references".to_string(),
+                            ));
+                        }
+                        pos = if name_end > name_start {
+                            name_end
+                        } else {
+                            after
+                        };
+                        continue;
+                    }
+
+                    // Try #<digits> (issue reference)
+                    if content_bytes[after].is_ascii_digit() {
+                        let mut num_end = after;
+                        while num_end < content_len
+                            && content_bytes[num_end].is_ascii_digit()
+                        {
+                            num_end += 1;
+                        }
+                        let num = &content[after..num_end];
+                        results.push((
+                            format!("Wiki/Issue/{num}"),
+                            "references".to_string(),
+                        ));
+                        pos = num_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        pos += 1;
     }
 
     results

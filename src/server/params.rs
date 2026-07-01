@@ -85,7 +85,7 @@ pub struct SearchParams {
 pub struct MemoryParams {
     /// Action to perform.
     #[schemars(
-        description = "Action: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote"
+        description = "Action: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote, auto-promote"
     )]
     pub action: String,
     /// Block label.
@@ -146,6 +146,9 @@ pub struct MemoryParams {
     /// Durability level.
     #[schemars(description = "Durability: transient, candidate, durable")]
     pub durability: Option<String>,
+    /// Dry-run mode for auto-promote.
+    #[schemars(description = "Dry-run mode (evaluate but don't promote)")]
+    pub dry_run: Option<bool>,
     /// Include event-log blocks.
     #[schemars(description = "Include event-log blocks")]
     pub include_event_logs: Option<bool>,

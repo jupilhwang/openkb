@@ -304,6 +304,45 @@ pub fn handle_promote(
     Ok(())
 }
 
+pub fn handle_auto_promote(
+    store: &MemoryBlockStore,
+    dry_run: bool,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let result = store.auto_promote(dry_run)?;
+
+    if json_output {
+        formatter::print_json(&json!({
+            "status": "ok",
+            "result": {
+                "promoted_count": result.promoted_count,
+                "total_candidates": result.total_candidates,
+                "criteria_used": result.criteria_used,
+                "dry_run": dry_run,
+            }
+        }));
+    } else {
+        let prefix = if dry_run { "[DRY RUN] " } else { "" };
+        if result.promoted_count == 0 {
+            let msg = format!(
+                "{prefix}No promotions: {} candidate(s) evaluated, none qualified",
+                result.total_candidates
+            );
+            formatter::print_text(&msg);
+        } else {
+            let mut lines = vec![format!(
+                "{prefix}Promoted {} of {} candidate(s) to durable:",
+                result.promoted_count, result.total_candidates
+            )];
+            if !result.criteria_used.is_empty() {
+                lines.push(format!("Criteria used: {}", result.criteria_used.join(", ")));
+            }
+            formatter::print_text(&lines.join("\n"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +431,58 @@ mod tests {
 
         let result = handle_promote(&store, "promotable2", "invalid", false);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn auto_promote_no_candidates() {
+        let store = test_store();
+        let result = handle_auto_promote(&store, false, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn auto_promote_qualifying_block() {
+        let store = test_store();
+        let mut block = MemoryBlock {
+            label: "qualifying".to_string(),
+            content: "content".to_string(),
+            durability: "candidate".to_string(),
+            importance: 0.85,
+            frequency: 5,
+            created_at: Some(
+                (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339(),
+            ),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&mut block).unwrap();
+
+        let result = handle_auto_promote(&store, false, false);
+        assert!(result.is_ok());
+
+        let block = store.get_block("qualifying").unwrap().unwrap();
+        assert_eq!(block.durability, "durable");
+    }
+
+    #[test]
+    fn auto_promote_dry_run_does_not_promote() {
+        let store = test_store();
+        let mut block = MemoryBlock {
+            label: "dry_run_test".to_string(),
+            content: "content".to_string(),
+            durability: "candidate".to_string(),
+            importance: 0.85,
+            frequency: 5,
+            created_at: Some(
+                (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339(),
+            ),
+            ..MemoryBlock::default()
+        };
+        store.set_block(&mut block).unwrap();
+
+        let result = handle_auto_promote(&store, true, false);
+        assert!(result.is_ok());
+
+        let block = store.get_block("dry_run_test").unwrap().unwrap();
+        assert_eq!(block.durability, "candidate");
     }
 }

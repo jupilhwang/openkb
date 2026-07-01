@@ -129,6 +129,19 @@ pub const CONSOLIDATION_DECAY_THRESHOLD: f64 = 0.1;
 pub const CONSOLIDATION_SIMILARITY_THRESHOLD: f64 = 0.8;
 
 // ---------------------------------------------------------------------------
+// Auto-promote constants
+// ---------------------------------------------------------------------------
+
+/// Minimum importance for auto-promote criterion.
+pub const AUTO_PROMOTE_MIN_IMPORTANCE: f64 = 0.8;
+
+/// Minimum frequency (recall appearances) for auto-promote criterion.
+pub const AUTO_PROMOTE_MIN_FREQUENCY: u32 = 3;
+
+/// Minimum age in days for auto-promote criterion.
+pub const AUTO_PROMOTE_MIN_AGE_DAYS: i64 = 7;
+
+// ---------------------------------------------------------------------------
 // Recall constants
 // ---------------------------------------------------------------------------
 

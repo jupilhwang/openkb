@@ -32,6 +32,7 @@ impl McpServer {
             "handoff" => self.memory_handoff(params).await,
             "distill" => self.memory_distill(params).await,
             "promote" => self.memory_promote(params).await,
+            "auto-promote" => self.memory_auto_promote(params).await,
             "log" => self.memory_log().await,
             other => status(
                 "❌",
@@ -39,7 +40,7 @@ impl McpServer {
                 &format!(
                     "invalid action: '{other}'. Use 'get', 'set', 'delete', 'list', \
                      'search', 'update', 'replace', 'consolidate', 'stats', 'related', \
-                     'unarchive', 'recall', 'handoff', 'distill', or 'promote'"
+                     'unarchive', 'recall', 'handoff', 'distill', 'promote', or 'auto-promote'"
                 ),
             ),
         }
@@ -726,6 +727,39 @@ impl McpServer {
                 "Error",
                 &format!("memory block not found: '{label}'"),
             ),
+            Err(e) => status("❌", "Error", &e.to_string()),
+        }
+    }
+
+    async fn memory_auto_promote(&self, params: MemoryParams) -> String {
+        let dry_run = params.dry_run.unwrap_or(false);
+        let store = self.state.memory_store.lock().await;
+        match store.auto_promote(dry_run) {
+            Ok(result) => {
+                let prefix = if dry_run { "[DRY RUN] " } else { "" };
+                if result.promoted_count == 0 {
+                    status(
+                        "ℹ️",
+                        &format!("{prefix}No promotions"),
+                        &format!(
+                            "No candidate blocks qualified for promotion (evaluated {})",
+                            result.total_candidates
+                        ),
+                    )
+                } else {
+                    let mut lines = vec![format!(
+                        "{}Promoted {} of {} candidate block(s) to durable:",
+                        prefix, result.promoted_count, result.total_candidates
+                    )];
+                    if !result.criteria_used.is_empty() {
+                        lines.push(format!(
+                            "Criteria used: {}",
+                            result.criteria_used.join(", ")
+                        ));
+                    }
+                    lines.join("\n")
+                }
+            }
             Err(e) => status("❌", "Error", &e.to_string()),
         }
     }

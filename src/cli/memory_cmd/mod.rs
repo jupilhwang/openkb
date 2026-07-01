@@ -196,6 +196,12 @@ pub enum MemoryAction {
         #[arg(long)]
         durability: String,
     },
+    /// Auto-promote candidate blocks to durable (2-of-3 criteria).
+    AutoPromote {
+        /// Only report, don't actually promote.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Execute the memory subcommand with the default store.
@@ -300,6 +306,9 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
         } => actions::handle_distill(store, label, content, related_to.as_deref(), json_output),
         MemoryAction::Promote { label, durability } => {
             actions::handle_promote(store, label, durability, json_output)
+        }
+        MemoryAction::AutoPromote { dry_run } => {
+            actions::handle_auto_promote(store, *dry_run, json_output)
         }
     }
 }
@@ -427,6 +436,26 @@ mod tests {
                 trigger: "session_start".to_string(),
                 project: None,
             },
+        };
+        let result = execute_with_store(&store, &args, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn execute_auto_promote_on_empty_store() {
+        let store = test_store();
+        let args = MemoryArgs {
+            action: MemoryAction::AutoPromote { dry_run: false },
+        };
+        let result = execute_with_store(&store, &args, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn execute_auto_promote_dry_run() {
+        let store = test_store();
+        let args = MemoryArgs {
+            action: MemoryAction::AutoPromote { dry_run: true },
         };
         let result = execute_with_store(&store, &args, false);
         assert!(result.is_ok());
