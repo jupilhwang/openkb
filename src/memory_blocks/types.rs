@@ -39,6 +39,9 @@ pub struct MemoryBlock {
     pub updated_at: Option<String>,
     /// Computed field, not stored in DB.
     pub decay_score: f64,
+    /// Computed field: count of backlinks (incoming references).
+    /// Populated during recall; not stored in DB.
+    pub backlink_count: usize,
 }
 
 impl Default for MemoryBlock {
@@ -63,6 +66,7 @@ impl Default for MemoryBlock {
             created_at: None,
             updated_at: None,
             decay_score: 0.0,
+            backlink_count: 0,
         }
     }
 }

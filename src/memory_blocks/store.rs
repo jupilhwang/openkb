@@ -8,13 +8,17 @@
 //! - `update_block` - Update block metadata
 //! - `replace_content` - Replace content in a block
 
+use std::collections::BTreeMap;
+
 use chrono::Utc;
 use rusqlite::params;
 
 use crate::error::{RememError, Result};
 use crate::types::DEFAULT_IMPORTANCE;
 
-use super::helpers::{infer_memory_type, row_to_block, truncate_to_limit, validate_label};
+use super::helpers::{
+    extract_wiki_links, infer_memory_type, row_to_block, truncate_to_limit, validate_label,
+};
 use super::types::{BlockUpdates, ListFilters, MemoryBlock};
 use super::MemoryBlockStore;
 
@@ -119,6 +123,19 @@ impl MemoryBlockStore {
                 durability,
             ],
         )?;
+
+        // Auto-populate related_to from [[WikiLink]] references for wiki pages
+        if block.label.starts_with("Wiki/")
+            && block.label != "Wiki/Index"
+            && !block.label.starts_with("Wiki/Category/")
+        {
+            self.update_wiki_links(&block.label, &content)?;
+        }
+
+        // Auto-maintain Wiki/Index when a wiki page is written
+        if block.label.starts_with("Wiki/") && block.label != "Wiki/Index" {
+            self.update_wiki_index()?;
+        }
 
         Ok(())
     }
@@ -273,5 +290,147 @@ impl MemoryBlockStore {
         let mut updated = block;
         updated.content = new_content;
         self.set_block(&updated)
+    }
+
+    /// Extract WikiLinks from content and update `related_to` for the current
+    /// block and backlinks on any target blocks that exist.
+    fn update_wiki_links(&self, label: &str, content: &str) -> Result<()> {
+        let links = extract_wiki_links(content);
+
+        // Filter out self-references
+        let links: Vec<_> = links
+            .into_iter()
+            .filter(|(target, _)| target != label)
+            .collect();
+
+        if links.is_empty() {
+            return Ok(());
+        }
+
+        let now = Utc::now().to_rfc3339();
+
+        // Build related_to entries for the current block
+        let related_to: Vec<serde_json::Value> = links
+            .iter()
+            .map(|(target, relation)| {
+                serde_json::json!({"label": target, "relation": relation})
+            })
+            .collect();
+        let related_json = serde_json::to_string(&related_to)?;
+
+        // Update current block's related_to
+        self.conn.execute(
+            "UPDATE memory_blocks SET related_to = ?1, updated_at = ?2 WHERE label = ?3",
+            params![related_json, now, label],
+        )?;
+
+        // Add backlinks to target blocks that exist
+        for (target, _) in &links {
+            if let Some(target_block) = self.get_block(target)? {
+                if target_block.read_only {
+                    continue;
+                }
+                // Check if backlink already exists to avoid duplicates
+                let has_backlink = target_block.related_to.iter().any(|r| {
+                    r.get("label").and_then(|v| v.as_str()) == Some(label)
+                        && r.get("relation").and_then(|v| v.as_str()) == Some("referenced_by")
+                });
+
+                if !has_backlink {
+                    let mut updated_related = target_block.related_to.clone();
+                    updated_related.push(serde_json::json!({
+                        "label": label,
+                        "relation": "referenced_by"
+                    }));
+                    let target_related_json = serde_json::to_string(&updated_related)?;
+                    self.conn.execute(
+                        "UPDATE memory_blocks SET related_to = ?1, updated_at = ?2 WHERE label = ?3",
+                        params![target_related_json, now, target],
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------------
+    // Wiki namespace
+    // ---------------------------------------------------------------------------
+
+    /// Rebuild the `Wiki/Index` table-of-contents from scratch.
+    ///
+    /// Queries all blocks whose label starts with `Wiki/` (excluding `Wiki/Index`
+    /// itself and `Wiki/Category/*`), groups them by the first path segment after
+    /// `Wiki/`, and writes a Markdown-formatted index.
+    pub fn update_wiki_index(&self) -> Result<()> {
+        // Debounce: skip rebuild if within 5 seconds of last one.
+        // Prevents write amplification when multiple Wiki pages are written
+        // rapidly (e.g., bulk import). At <100 pages the cost is negligible,
+        // but this guard keeps it predictable at any scale.
+        let now = Utc::now().timestamp_millis() as u64;
+        let last = self.last_index_update_at.get();
+        if last > 0 && now - last < 5000 {
+            return Ok(());
+        }
+        self.last_index_update_at.set(now);
+
+        let mut stmt = self.conn.prepare(
+            r#"SELECT * FROM memory_blocks
+               WHERE label LIKE 'Wiki/%'
+                 AND label != 'Wiki/Index'
+                 AND label NOT LIKE 'Wiki/Category/%'
+               ORDER BY label"#,
+        )?;
+        let blocks: Vec<MemoryBlock> = stmt
+            .query_map([], row_to_block)?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        // Group by first path segment after "Wiki/"
+        let mut groups: BTreeMap<String, Vec<&MemoryBlock>> = BTreeMap::new();
+        for block in &blocks {
+            let rest = block.label.strip_prefix("Wiki/").unwrap_or("");
+            if let Some(category) = rest.split('/').next() {
+                if !category.is_empty() {
+                    groups.entry(category.to_string()).or_default().push(block);
+                }
+            }
+        }
+
+        // Build Markdown-formatted index
+        let now = Utc::now().to_rfc3339();
+        let mut content = format!("# Wiki Index\n*Last updated: {now}*\n\n");
+        for (category, members) in &groups {
+            content.push_str(&format!("## {} ({})\n", category, members.len()));
+            for block in members {
+                let snippet = block
+                    .content
+                    .lines()
+                    .next()
+                    .map(|s| {
+                        let trimmed = s.trim();
+                        if trimmed.len() > 80 {
+                            format!("{}...", &trimmed[..80])
+                        } else {
+                            trimmed.to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                content.push_str(&format!("- [[{}]] — {}\n", block.label, snippet));
+            }
+            content.push('\n');
+        }
+
+        let index_block = MemoryBlock {
+            label: "Wiki/Index".to_string(),
+            content,
+            tags: vec!["wiki".to_string(), "index".to_string()],
+            importance: 0.9,
+            durability: "durable".to_string(),
+            ..Default::default()
+        };
+        self.set_block(&index_block)?;
+        Ok(())
     }
 }

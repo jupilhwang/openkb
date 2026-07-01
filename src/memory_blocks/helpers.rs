@@ -52,12 +52,77 @@ pub(crate) fn extract_label_prefix(label: &str) -> Option<String> {
     re.captures(label).map(|c| c[1].to_string())
 }
 
+/// Extract WikiLinks (`[[PageName]]` or `[[PageName|DisplayText]]`) from content.
+///
+/// Handles nested brackets by extracting only the outermost link.
+/// Returns a list of `(full_label, relation)` pairs where full_label is `Wiki/PageName`.
+/// Empty brackets `[[]]` and content without any links return an empty vec.
+pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i + 1 < len {
+        if bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            let inner_start = i + 2;
+            let mut depth = 1;
+            let mut j = inner_start;
+
+            // Scan forward tracking bracket nesting
+            while j + 1 < len && depth > 0 {
+                if bytes[j] == b'[' && bytes[j + 1] == b'[' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b']' && bytes[j + 1] == b']' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+
+            if depth == 0 {
+                // j advanced past ]], so inner content is [inner_start .. j-2]
+                let inner = &content[inner_start..j - 2];
+                if !inner.is_empty() {
+                    let (name, _display) = inner
+                        .split_once('|')
+                        .map(|(n, d)| (n.trim(), d.trim()))
+                        .unwrap_or((inner.trim(), ""));
+                    if !name.is_empty() {
+                        results.push((format!("Wiki/{name}"), "references".to_string()));
+                    }
+                }
+                i = j;
+            } else {
+                i = j.max(inner_start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    results
+}
+
 /// Validate that a label is safe for use.
 pub(crate) fn validate_label(label: &str) -> Result<()> {
     if label.is_empty() || label.trim().is_empty() {
         return Err(RememError::MemoryBlock("Label cannot be empty".into()));
     }
-    if label.contains('/') || label.contains('\\') || label.contains("..") {
+    // Wiki namespace labels may use forward slashes for hierarchy
+    if label.starts_with("Wiki/") {
+        if label.contains('\\') || label.contains("..") {
+            return Err(RememError::MemoryBlock(format!(
+                "Label '{label}' contains invalid characters (\\, or ..)"
+            )));
+        }
+    } else if label.contains('/') || label.contains('\\') || label.contains("..") {
         return Err(RememError::MemoryBlock(format!(
             "Label '{label}' contains invalid characters (/, \\, or ..)"
         )));
@@ -177,5 +242,6 @@ pub(crate) fn row_to_block(row: &rusqlite::Row) -> rusqlite::Result<MemoryBlock>
             .get::<_, String>("durability")
             .unwrap_or_else(|_| "transient".to_string()),
         decay_score: 0.0,
+        backlink_count: 0,
     })
 }

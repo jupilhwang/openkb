@@ -3,10 +3,12 @@
 //! Contains methods for building structured recall packs
 //! based on different triggers (session_start, before_task, etc.).
 
+use rusqlite::params;
+
 use crate::error::Result;
 use crate::types::RECALL_PER_SECTION_LIMIT;
 
-use super::helpers::clone_base_filters;
+use super::helpers::{clone_base_filters, row_to_block};
 use super::types::{ListFilters, RecallPack};
 use super::MemoryBlockStore;
 
@@ -59,6 +61,42 @@ impl MemoryBlockStore {
                         ..clone_base_filters(&base_filters)
                     })?,
                 );
+                // Wiki pages: up to 5 most recently updated (not Index)
+                {
+                    let mut stmt = self.conn.prepare(
+                        r#"SELECT * FROM memory_blocks
+                           WHERE label LIKE 'Wiki/%'
+                             AND label != 'Wiki/Index'
+                           ORDER BY updated_at DESC
+                           LIMIT ?1"#,
+                    )?;
+                    let mut wiki_pages: Vec<_> = stmt
+                        .query_map(params![RECALL_PER_SECTION_LIMIT as i64], row_to_block)?
+                        .filter_map(|r| r.ok())
+                        .collect();
+
+                    // Populate backlink count for each wiki page
+                    for page in &mut wiki_pages {
+                        // Escape LIKE wildcards and SQL special chars for safe parameterized query.
+                        // Backslash must be escaped first to avoid interfering with other escapes.
+                        let escaped = page
+                            .label
+                            .replace("\\", "\\\\")   // Escape backslash
+                            .replace("%", "\\%")     // Escape LIKE wildcard %
+                            .replace("_", "\\_")     // Escape LIKE wildcard _
+                            .replace("'", "''");     // Escape single quote for SQL
+                        let count: usize = self.conn.query_row(
+                            "SELECT COUNT(*) FROM memory_blocks \
+                             WHERE related_to IS NOT NULL \
+                             AND related_to LIKE '%\"label\":\"' || ?1 || '\"%' ESCAPE '\\'",
+                            params![escaped],
+                            |row| row.get(0),
+                        ).unwrap_or(0);
+                        page.backlink_count = count;
+                    }
+
+                    result.insert("wiki_pages".to_string(), wiki_pages);
+                }
             }
             "before_task" => {
                 result.insert(

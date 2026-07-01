@@ -15,6 +15,7 @@
 //! - `recall` - Recall pack building
 //! - `stats` - Statistics and related blocks
 
+use std::cell::Cell;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -43,7 +44,7 @@ pub use types::{
 // Re-export helpers for testing
 #[cfg(test)]
 pub(crate) use helpers::{
-    extract_label_prefix, infer_memory_type, similarity_ratio, validate_label,
+    extract_label_prefix, extract_wiki_links, infer_memory_type, similarity_ratio, validate_label,
 };
 
 // ---------------------------------------------------------------------------
@@ -59,6 +60,9 @@ pub struct MemoryBlockStore {
     pub(crate) max_entries: usize,
     pub(crate) max_bytes: usize,
     pub(crate) purge_grace_days: u64,
+    /// Timestamp (ms since epoch) of the last Wiki index rebuild.
+    /// Used to debounce index updates: skips rebuild if within 5s of last.
+    last_index_update_at: Cell<u64>,
 }
 
 impl MemoryBlockStore {
@@ -76,6 +80,7 @@ impl MemoryBlockStore {
             max_entries: MEMORY_MAX_ENTRIES_DEFAULT,
             max_bytes: MEMORY_MAX_BYTES_DEFAULT,
             purge_grace_days: MEMORY_PURGE_GRACE_DAYS_DEFAULT,
+            last_index_update_at: Cell::new(0),
         };
         store.init_tables()?;
         store.run_migrations()?;
@@ -90,6 +95,7 @@ impl MemoryBlockStore {
             max_entries: MEMORY_MAX_ENTRIES_DEFAULT,
             max_bytes: MEMORY_MAX_BYTES_DEFAULT,
             purge_grace_days: MEMORY_PURGE_GRACE_DAYS_DEFAULT,
+            last_index_update_at: Cell::new(0),
         };
         store.init_tables()?;
         store.run_migrations()?;
@@ -181,6 +187,22 @@ mod tests {
         let retrieved = store.get_block("test_block").unwrap().unwrap();
         assert_eq!(retrieved.label, "test_block");
         assert_eq!(retrieved.content, "hello world");
+    }
+
+    #[test]
+    fn set_wiki_block_creates_index() {
+        let store = make_store();
+        let page = make_block("Wiki/ErrorPattern/Test", "test content for error pattern wiki page");
+        store.set_block(&page).unwrap();
+
+        let index = store.get_block("Wiki/Index").unwrap();
+        assert!(index.is_some(), "Wiki/Index should be auto-created");
+        let index = index.unwrap();
+        assert!(index.content.contains("ErrorPattern"));
+        assert!(index.content.contains("Wiki/ErrorPattern/Test"));
+        assert!(index.tags.contains(&"wiki".to_string()));
+        assert!(index.tags.contains(&"index".to_string()));
+        assert!((index.importance - 0.9).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -590,6 +612,19 @@ mod tests {
     }
 
     #[test]
+    fn recall_session_start_includes_wiki_pages() {
+        let store = make_store();
+        let page = make_block("Wiki/Guide/TestPage", "This is a guide for testing");
+        store.set_block(&page).unwrap();
+
+        let pack = store.recall("session_start", None).unwrap();
+        assert!(pack.contains_key("wiki_pages"));
+        let pages = pack.get("wiki_pages").unwrap();
+        assert!(!pages.is_empty());
+        assert!(pages.iter().any(|b| b.label == "Wiki/Guide/TestPage"));
+    }
+
+    #[test]
     fn recall_before_task_returns_sections() {
         let pack = make_store().recall("before_task", None).unwrap();
         assert!(pack.contains_key("error_patterns"));
@@ -694,6 +729,13 @@ mod tests {
     }
 
     #[test]
+    fn validate_wiki_label_accepted() {
+        assert!(validate_label("Wiki/ErrorPattern/AutoTrigger").is_ok());
+        assert!(validate_label("Wiki/Index").is_ok());
+        assert!(validate_label("Wiki/Guide/McpClientUsage").is_ok());
+    }
+
+    #[test]
     fn validate_label_with_dot_prefix_rejected() {
         assert!(validate_label(".hidden").is_err());
     }
@@ -765,5 +807,186 @@ mod tests {
 
         let retrieved = store.get_block("trunc").unwrap().unwrap();
         assert_eq!(retrieved.content.len(), 100);
+    }
+
+    // -- WikiLink extraction (pure helper) --
+
+    #[test]
+    fn extract_wiki_links_simple() {
+        let links = extract_wiki_links("See [[OtherPage]] for info");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/OtherPage");
+        assert_eq!(links[0].1, "references");
+    }
+
+    #[test]
+    fn extract_wiki_links_display_text() {
+        let links = extract_wiki_links("See [[PageName|Display Text]]");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/PageName");
+        assert_eq!(links[0].1, "references");
+    }
+
+    #[test]
+    fn extract_wiki_links_multiple() {
+        let links = extract_wiki_links("Links: [[A]] and [[B|bee]] and [[C]]");
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].0, "Wiki/A");
+        assert_eq!(links[1].0, "Wiki/B");
+        assert_eq!(links[2].0, "Wiki/C");
+    }
+
+    #[test]
+    fn extract_wiki_links_empty_brackets_skipped() {
+        let links = extract_wiki_links("Empty [[]] here");
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn extract_wiki_links_nested_brackets() {
+        let links = extract_wiki_links("Outer [[Page [[Nested]] stuff]]");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/Page [[Nested]] stuff");
+    }
+
+    #[test]
+    fn extract_wiki_links_no_links() {
+        let links = extract_wiki_links("Just plain text without brackets");
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn extract_wiki_links_empty_content() {
+        let links = extract_wiki_links("");
+        assert!(links.is_empty());
+    }
+
+    // -- WikiLink integration in set_block --
+
+    #[test]
+    fn set_wiki_block_parses_wikilinks() {
+        let store = make_store();
+        let page = make_block("Wiki/MyPage", "See [[OtherPage]] for more info");
+        store.set_block(&page).unwrap();
+
+        let my_page = store.get_block("Wiki/MyPage").unwrap().unwrap();
+        assert!(
+            !my_page.related_to.is_empty(),
+            "MyPage should have related_to entries"
+        );
+        let has_link = my_page.related_to.iter().any(|r| {
+            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/OtherPage")
+                && r.get("relation").and_then(|v| v.as_str()) == Some("references")
+        });
+        assert!(has_link, "MyPage should link to Wiki/OtherPage");
+    }
+
+    #[test]
+    fn set_wiki_block_self_reference_skipped() {
+        let store = make_store();
+        let page = make_block("Wiki/SamePage", "See [[SamePage]] for self-ref");
+        store.set_block(&page).unwrap();
+
+        let my_page = store.get_block("Wiki/SamePage").unwrap().unwrap();
+        let self_ref = my_page.related_to.iter().any(|r| {
+            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/SamePage")
+        });
+        assert!(!self_ref, "Self reference should be skipped");
+    }
+
+    #[test]
+    fn set_wiki_block_backlink_created() {
+        let store = make_store();
+        // Create target first
+        let target = make_block("Wiki/OtherPage", "target content");
+        store.set_block(&target).unwrap();
+
+        // Create a page that links to target
+        let page = make_block("Wiki/MyPage", "See [[OtherPage]] for info");
+        store.set_block(&page).unwrap();
+
+        // Target should have a backlink to MyPage
+        let retrieved = store.get_block("Wiki/OtherPage").unwrap().unwrap();
+        let has_backlink = retrieved.related_to.iter().any(|r| {
+            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/MyPage")
+                && r.get("relation").and_then(|v| v.as_str()) == Some("referenced_by")
+        });
+        assert!(has_backlink, "Target should have backlink from MyPage");
+    }
+
+    #[test]
+    fn set_wiki_block_no_wikilinks_untouched() {
+        let store = make_store();
+        let page = make_block("Wiki/NoLinks", "Just plain wiki content");
+        store.set_block(&page).unwrap();
+
+        let retrieved = store.get_block("Wiki/NoLinks").unwrap().unwrap();
+        assert!(
+            retrieved.related_to.is_empty(),
+            "No WikiLinks means related_to stays empty"
+        );
+    }
+
+    #[test]
+    fn set_wiki_block_display_text_link() {
+        let store = make_store();
+        let page = make_block("Wiki/MyPage", "Visit [[OtherPage|click here]]");
+        store.set_block(&page).unwrap();
+
+        let my_page = store.get_block("Wiki/MyPage").unwrap().unwrap();
+        let has_link = my_page.related_to.iter().any(|r| {
+            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/OtherPage")
+        });
+        assert!(has_link, "Display text should still create correct link target");
+    }
+
+    #[test]
+    fn set_wiki_block_index_and_category_skipped() {
+        let store = make_store();
+        // Wiki/Index should not have WikiLink extraction
+        let index = make_block("Wiki/Index", "See [[SomePage]]");
+        store.set_block(&index).unwrap();
+        let retrieved = store.get_block("Wiki/Index").unwrap().unwrap();
+        assert!(
+            retrieved.related_to.is_empty(),
+            "Wiki/Index should not have link extraction"
+        );
+
+        // Wiki/Category pages should not have WikiLink extraction
+        let cat = make_block("Wiki/Category/Test", "See [[SomePage]]");
+        store.set_block(&cat).unwrap();
+        let retrieved = store.get_block("Wiki/Category/Test").unwrap().unwrap();
+        assert!(
+            retrieved.related_to.is_empty(),
+            "Wiki/Category pages should not have link extraction"
+        );
+    }
+
+    #[test]
+    fn set_wiki_block_backlink_only_on_existing_target() {
+        let store = make_store();
+        // Create a page that links to a non-existent target
+        let page = make_block("Wiki/MyPage", "See [[NonExistent]] for info");
+        store.set_block(&page).unwrap();
+
+        // NonExistent doesn't exist, but MyPage should still have its related_to set
+        let my_page = store.get_block("Wiki/MyPage").unwrap().unwrap();
+        let has_link = my_page.related_to.iter().any(|r| {
+            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/NonExistent")
+        });
+        assert!(has_link, "Link to non-existent target should still be recorded");
+
+        // But no backlink block should have been created
+        let non_existent = store.get_block("Wiki/NonExistent").unwrap();
+        assert!(non_existent.is_none(), "Non-existent target should not be auto-created");
+    }
+
+    // -- WikiLink extraction re-exported for direct testing --
+
+    #[test]
+    fn extract_wiki_links_re_exported() {
+        let links = extract_wiki_links("[[Test]]");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "Wiki/Test");
     }
 }
