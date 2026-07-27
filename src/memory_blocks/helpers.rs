@@ -62,17 +62,11 @@ pub(crate) fn extract_label_prefix(label: &str) -> Option<String> {
 /// Handles nested brackets by extracting only the outermost link.
 /// Returns a list of `(full_label, relation)` pairs where full_label is `Wiki/...`.
 /// Empty brackets `[[]]` and content without any links return an empty vec.
-pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
-    if content.is_empty() {
-        return Vec::new();
-    }
-
-    let mut results = Vec::new();
+fn extract_standard_wiki_links(content: &str, results: &mut Vec<(String, String)>) {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut i = 0;
 
-    // Pass 1: [[WikiLink]] syntax
     while i + 1 < len {
         if bytes[i] == b'[' && bytes[i + 1] == b'[' {
             let inner_start = i + 2;
@@ -112,17 +106,9 @@ pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
             i += 1;
         }
     }
+}
 
-    // Pass 2: External reference syntax (#42, #PRD/xxx, #Arch/xxx)
-    //
-    // We scan byte-by-byte to find `#` preceded by whitespace or at position 0.
-    // After `#`, we check for:
-    //   - digits only → issue reference
-    //   - "PRD/" prefix → PRD reference
-    //   - "Arch/" prefix → Architecture reference
-    //
-    // This avoids matching markdown headers (`# Heading`) because those have
-    // a space after `#`, which our digit/prefix checks reject.
+fn extract_external_reference_links(content: &str, results: &mut Vec<(String, String)>) {
     let content_bytes = content.as_bytes();
     let content_len = content_bytes.len();
     let mut pos = 0;
@@ -217,7 +203,16 @@ pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
         }
         pos += 1;
     }
+}
 
+pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    extract_standard_wiki_links(content, &mut results);
+    extract_external_reference_links(content, &mut results);
     results
 }
 
