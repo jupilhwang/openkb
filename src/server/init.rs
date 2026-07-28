@@ -76,7 +76,20 @@ pub fn init_app_state(config: Config) -> std::result::Result<Arc<AppState>, Reme
     let memory_store = MemoryBlockStore::new(&memory_db)?;
     seed_default_blocks(&memory_store);
 
-    Ok(Arc::new(AppState::new(config, memory_store)))
+    // Init event store
+    let event_db = config.cache_dir.join("event_log.sqlite");
+    let event_store = crate::event_log::EventStore::open(&event_db)
+        .map_err(|e| RememError::MemoryBlock(e.to_string()))?;
+
+    // Init handle store
+    let handle_store = Arc::new(crate::ctx_fetch::InMemoryHandleStore::new());
+
+    Ok(Arc::new(AppState::with_stores(
+        config,
+        memory_store,
+        event_store,
+        handle_store,
+    )))
 }
 
 /// Perform boot-time document indexing and BM25 index construction.
