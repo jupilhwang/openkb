@@ -278,11 +278,31 @@ pub(crate) fn truncate_to_limit(content: &str, limit: i32) -> String {
     content[..end].to_string()
 }
 
-/// Compute line-based similarity ratio between two strings.
+/// Compute similarity ratio between two strings.
 ///
 /// Uses normalized Damerau-Levenshtein distance from the `strsim` crate
 /// as a replacement for Python's `SequenceMatcher.ratio()`.
+#[cfg(test)]
 pub(crate) fn similarity_ratio(a: &str, b: &str) -> f64 {
+    similarity_ratio_thresholded(a, b, 0.0)
+}
+
+/// Compute similarity ratio with a caller-supplied threshold, applying a
+/// length-based early exit: the minimum possible edit distance is
+/// `|len(a) - len(b)|`, so if that alone exceeds `(1 - threshold) * max_len`
+/// the ratio can never reach `threshold` and we return 0 without computing
+/// the full Damerau-Levenshtein distance.
+pub(crate) fn similarity_ratio_thresholded(a: &str, b: &str, threshold: f64) -> f64 {
+    debug_assert!((0.0..=1.0).contains(&threshold), "threshold must be in [0, 1]");
+    // strsim normalizes by character count, so the guard must too — byte
+    // lengths would wrongly early-exit multi-byte UTF-8 strings.
+    let ca = a.chars().count();
+    let cb = b.chars().count();
+    let max_len = ca.max(cb) as f64;
+    let len_gap = (ca as isize - cb as isize).unsigned_abs() as f64;
+    if len_gap > (1.0 - threshold) * max_len {
+        return 0.0;
+    }
     strsim::normalized_damerau_levenshtein(a, b)
 }
 

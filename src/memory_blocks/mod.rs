@@ -46,7 +46,8 @@ pub use consolidation::AutoPromoteResult;
 // Re-export helpers for testing
 #[cfg(test)]
 pub(crate) use helpers::{
-    extract_label_prefix, extract_wiki_links, infer_memory_type, similarity_ratio, validate_label,
+    extract_label_prefix, extract_wiki_links, infer_memory_type, similarity_ratio,
+    similarity_ratio_thresholded, validate_label,
 };
 
 // ---------------------------------------------------------------------------
@@ -796,6 +797,35 @@ mod tests {
     fn similarity_completely_different() {
         let ratio = similarity_ratio("aaa", "zzz");
         assert!(ratio < 0.5);
+    }
+
+    #[test]
+    fn similarity_thresholded_early_exit_on_length_gap() {
+        // |len diff| = 37 > (1 - 0.8) * 38 = 7.6 → can never reach 0.8 → must return 0
+        let ratio = similarity_ratio_thresholded(
+            "a",
+            "a very long string that differs a lot",
+            0.8,
+        );
+        assert_eq!(ratio, 0.0);
+    }
+
+    #[test]
+    fn similarity_thresholded_similar_still_high() {
+        let ratio = similarity_ratio_thresholded("hello world", "hello world", 0.8);
+        assert!((ratio - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn similarity_thresholded_unicode_multibyte_not_false_negative() {
+        // Both strings are 120 chars, but `a` uses 20 multibyte "中" (3 bytes
+        // each → 160 bytes) while `b` uses 20 ASCII "b" (120 bytes). True ratio
+        // = 1 - 20/120 ≈ 0.833 ≥ 0.8. A byte-length guard would wrongly return
+        // 0.0 because |160 - 120| = 40 > (1 - 0.8) * 160 = 32.
+        let a = format!("{}{}", "a".repeat(100), "中".repeat(20));
+        let b = format!("{}{}", "a".repeat(100), "b".repeat(20));
+        let ratio = similarity_ratio_thresholded(&a, &b, 0.8);
+        assert!(ratio > 0.0, "expected non-zero ratio, got {ratio}");
     }
 
     // -- Content truncation --

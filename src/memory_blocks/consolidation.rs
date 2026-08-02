@@ -14,7 +14,7 @@ use rusqlite::params;
 use crate::error::{RememError, Result};
 use crate::types::{AUTO_PROMOTE_MIN_AGE_DAYS, AUTO_PROMOTE_MIN_FREQUENCY, AUTO_PROMOTE_MIN_IMPORTANCE};
 
-use super::helpers::{extract_label_prefix, row_to_block, similarity_ratio};
+use super::helpers::{extract_label_prefix, row_to_block, similarity_ratio_thresholded};
 use super::types::{ConsolidationResult, ListFilters, MemoryBlock};
 use super::MemoryBlockStore;
 
@@ -114,7 +114,8 @@ impl MemoryBlockStore {
                     if self.is_protected(&members[j].1) {
                         continue;
                     }
-                    let ratio = similarity_ratio(&members[i].1.content, &members[j].1.content);
+                    let ratio =
+                        similarity_ratio_thresholded(&members[i].1.content, &members[j].1.content, similarity_threshold);
                     if ratio >= similarity_threshold {
                         if merge_content {
                             self.merge_into_survivor(&members[i].1.label, &members[j].1)?;
