@@ -8,7 +8,7 @@ use crate::bm25::BM25Search;
 use crate::error::Result;
 use crate::fts5::FTS5Search;
 use crate::fuzzy::FuzzyCorrector;
-use crate::reranker::Reranker;
+use crate::reranker::{blend_rerank_score, RerankPassage, Reranker};
 use crate::semantic::{OllamaEmbeddingClient, SemanticSearch};
 use crate::types::{Document, HybridResult, SearchResult, RRF_K, RERANK_TOP_N, SNIPPET_MAX_LEN};
 
@@ -107,23 +107,50 @@ impl HybridSearch {
             apply_proximity_boost(&mut fused, &query_terms, documents);
         }
 
-        // Reranking
+        // Reranking with rank-aware blending
         if let Some(ref reranker) = self.reranker {
             if reranker.is_enabled() {
-                let passages: Vec<(String, f64)> = fused
+                let passages: Vec<RerankPassage> = fused
                     .iter()
                     .take(RERANK_TOP_N)
-                    .map(|r| (r.id.clone(), r.score))
+                    .map(|r| RerankPassage {
+                        id: r.id.clone(),
+                        text: documents
+                            .get(&r.id)
+                            .map(|d| d.content.clone())
+                            .unwrap_or_default(),
+                        score: r.score,
+                    })
                     .collect();
-                let reranked = reranker.rerank(query, &passages, limit);
+                let reranked = reranker.rerank(query, &passages, limit).await;
                 let score_map: HashMap<String, f64> = reranked.into_iter().collect();
+                let max_original = fused
+                    .iter()
+                    .map(|r| r.score)
+                    .fold(0.0_f64, f64::max)
+                    .max(1e-9);
                 fused.retain(|r| score_map.contains_key(&r.id));
-                for r in &mut fused {
-                    if let Some(&new_score) = score_map.get(&r.id) {
-                        r.rerank_score = new_score;
-                    }
-                }
-                fused.sort_by(|a, b| b.rerank_score.partial_cmp(&a.rerank_score).unwrap_or(std::cmp::Ordering::Equal));
+                let mut ranked: Vec<(usize, HybridResult)> = fused
+                    .into_iter()
+                    .map(|mut r| {
+                        let rank = passages
+                            .iter()
+                            .position(|p| p.id == r.id)
+                            .unwrap_or(usize::MAX - 1);
+                        if let Some(&new_score) = score_map.get(&r.id) {
+                            r.rerank_score = new_score;
+                            let normalized_original = r.score / max_original;
+                            r.score = blend_rerank_score(normalized_original, new_score, rank);
+                        }
+                        (rank, r)
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| {
+                    b.1.score
+                        .partial_cmp(&a.1.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                fused = ranked.into_iter().map(|(_, r)| r).collect();
             }
         }
 

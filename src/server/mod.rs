@@ -171,7 +171,7 @@ mod tests {
             query_expansion_base_url: "http://localhost:11434/v1".to_string(),
             query_expansion_model: "test-expand".to_string(),
             query_expansion_enabled: false,
-            use_reranker: false,
+            use_reranker: true,
             memory_max_entries: 2000,
             memory_max_bytes: 10_485_760,
             memory_purge_grace_days: 30,

@@ -278,7 +278,11 @@ impl McpServer {
             OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model).with_api_key(key);
         let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model));
         let reranker = if cfg.use_reranker {
-            Some(Reranker::new(true))
+            Some(Reranker::http(
+                &cfg.rerank_base_url,
+                &cfg.rerank_model,
+                resolve_api_key(&cfg.rerank_base_url),
+            ))
         } else {
             None
         };
