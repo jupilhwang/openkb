@@ -52,4 +52,10 @@ pub mod ctx_execute;
 // Phase 6: ctx_meta — compress, doctor, stats (observational/metadata tools).
 pub mod ctx_meta;
 
+// G2: Virtual filesystem, resources, skills, and peers.
+pub mod vfs;
+pub mod resources;
+pub mod skills;
+pub mod peers;
+
 pub use envelope::{Envelope, EnvelopeKind, Origin, Payload};

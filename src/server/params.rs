@@ -197,6 +197,64 @@ pub struct SystemParams {
     pub max_chars: Option<u32>,
 }
 
+/// Parameters for the `workspace` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WorkspaceParams {
+    /// Action to perform.
+    #[schemars(
+        description = "Action: list, tree, read, write, glob, grep, find, ingest, resources, watches, cancel_watch, refresh, skills, skill, skill_search, peers, peer_get, peer_set, peer_delete, peer_classify"
+    )]
+    pub action: String,
+    /// VFS URI (e.g. 'viking://resources/docs/a.md' or 'docs/a.md').
+    #[schemars(description = "VFS URI")]
+    pub uri: Option<String>,
+    /// Local filesystem path (alias for uri on reads).
+    #[schemars(description = "Local filesystem path")]
+    pub path: Option<String>,
+    /// Content to write.
+    #[schemars(description = "Content to write")]
+    pub content: Option<String>,
+    /// Glob or regex pattern.
+    #[schemars(description = "Glob or regex pattern")]
+    pub pattern: Option<String>,
+    /// Search query.
+    #[schemars(description = "Search query")]
+    pub query: Option<String>,
+    /// Resource source (local path, URL, or git URL).
+    #[schemars(description = "Resource source")]
+    pub source: Option<String>,
+    /// Target URI for ingestion.
+    #[schemars(description = "Target URI")]
+    pub to: Option<String>,
+    /// Description metadata.
+    #[schemars(description = "Description")]
+    pub description: Option<String>,
+    /// Tags metadata.
+    #[schemars(description = "Tags")]
+    pub tags: Option<Vec<String>>,
+    /// Crawl whole site for URL ingestion.
+    #[schemars(description = "Crawl whole site (URL sources)")]
+    pub site: Option<bool>,
+    /// Watch interval in minutes (0 = no watch).
+    #[schemars(description = "Watch interval in minutes")]
+    pub watch_interval: Option<f64>,
+    /// Maximum tree depth.
+    #[schemars(description = "Maximum tree depth")]
+    pub max_depth: Option<usize>,
+    /// Maximum results.
+    #[schemars(description = "Maximum results")]
+    pub limit: Option<usize>,
+    /// Skill or peer name.
+    #[schemars(description = "Skill or peer name")]
+    pub name: Option<String>,
+    /// Peer identifier.
+    #[schemars(description = "Peer identifier")]
+    pub peer_id: Option<String>,
+    /// Peer namespace.
+    #[schemars(description = "Peer namespace")]
+    pub namespace: Option<String>,
+}
+
 /// Parameters for the `ctx_execute` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct CtxExecuteParams {

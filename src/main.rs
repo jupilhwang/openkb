@@ -15,6 +15,9 @@ async fn main() -> anyhow::Result<()> {
         openkb::cli::Commands::System(ref args) => {
             openkb::cli::system_cmd::execute(args, cli.json)?;
         }
+        openkb::cli::Commands::Workspace(ref args) => {
+            openkb::cli::workspace_cmd::execute(args, cli.json)?;
+        }
         openkb::cli::Commands::Serve => {
             let config = openkb::config::Config::from_env();
             let state = openkb::server::init_app_state(config)?;

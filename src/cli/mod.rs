@@ -10,6 +10,7 @@ pub mod formatter;
 pub mod memory_cmd;
 pub mod search_cmd;
 pub mod system_cmd;
+pub mod workspace_cmd;
 
 /// Top-level CLI parser for openkb.
 #[derive(Parser, Debug)]
@@ -37,6 +38,8 @@ pub enum Commands {
     Search(search_cmd::SearchArgs),
     /// System management (status, index, onboarding).
     System(system_cmd::SystemArgs),
+    /// Workspace operations (VFS, resources, skills, peers).
+    Workspace(workspace_cmd::WorkspaceArgs),
     /// Start the MCP server on stdio transport.
     Serve,
 }

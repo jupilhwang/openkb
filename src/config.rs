@@ -19,6 +19,8 @@ pub struct Config {
     pub db_path: PathBuf,
     /// Cache directory for embeddings and other data.
     pub cache_dir: PathBuf,
+    /// Root directory for the virtual filesystem (resources, skills, peers).
+    pub vfs_root: PathBuf,
     /// Embedding model name (e.g. "bge-m3:latest").
     pub embedding_model: String,
     /// Base URL for the OpenAI-compatible embedding API.
@@ -63,6 +65,12 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
 
+        let vfs_root = PathBuf::from(
+            env::var("OPENKB_VFS_ROOT").unwrap_or_else(|_| {
+                cache_dir.join("vfs").to_string_lossy().into_owned()
+            }),
+        );
+
         let embedding_model =
             env::var("EMBEDDING_MODEL").unwrap_or_else(|_| "bge-m3:latest".into());
 
@@ -97,6 +105,7 @@ impl Config {
             search_root,
             db_path,
             cache_dir,
+            vfs_root,
             embedding_model,
             embedding_base_url,
             use_reranker,

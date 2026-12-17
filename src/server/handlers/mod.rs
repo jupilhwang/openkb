@@ -10,3 +10,4 @@ pub mod ctx;
 pub mod memory;
 pub mod search;
 pub mod system;
+pub mod workspace;

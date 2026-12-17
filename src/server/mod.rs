@@ -32,9 +32,10 @@ pub use format::{
 pub use init::{init_app_state, migrate_cache_dir, seed_default_blocks};
 pub use params::{
     CtxExecuteParams, CtxFetchParams, MemoryParams, SearchParams,
-    SystemParams,
+    SystemParams, WorkspaceParams,
 };
 pub use state::AppState;
+pub use handlers::workspace::run_workspace as execute_workspace;
 
 // ---------------------------------------------------------------------------
 // McpServer — rmcp tool handler
@@ -115,6 +116,14 @@ impl McpServer {
     async fn ctx_fetch(&self, #[tool(aggr)] params: CtxFetchParams) -> String {
         self.handle_ctx_fetch(params).await
     }
+
+    #[tool(
+        name = "workspace",
+        description = "Virtual workspace operations: VFS (list, tree, read, write, glob, grep, find), resources (ingest, resources, watches, cancel_watch, refresh), skills (skills, skill, skill_search), and peers (peers, peer_get, peer_set, peer_delete, peer_classify)."
+    )]
+    async fn workspace(&self, #[tool(aggr)] params: WorkspaceParams) -> String {
+        self.handle_workspace(params).await
+    }
 }
 
 #[tool(tool_box)]
@@ -151,6 +160,7 @@ mod tests {
             search_root: dir.to_path_buf(),
             db_path: dir.join("index.sqlite"),
             cache_dir: dir.to_path_buf(),
+            vfs_root: dir.join("vfs"),
             embedding_model: "test-model".to_string(),
             embedding_base_url: "http://localhost:11434/v1".to_string(),
             use_reranker: false,

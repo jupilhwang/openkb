@@ -1,0 +1,515 @@
+//! Workspace tool handlers: virtual filesystem, resources, skills, and peers.
+
+use crate::config::Config;
+use crate::peers::{self, PeerRecord, PeerStore};
+use crate::resources::{self, IngestOptions, ResourceStore};
+use crate::skills::SkillStore;
+use crate::vfs::VirtualFs;
+
+use super::super::format::status;
+use super::super::params::WorkspaceParams;
+use super::super::McpServer;
+
+impl McpServer {
+    /// Handle the workspace tool.
+    pub async fn handle_workspace(&self, params: WorkspaceParams) -> String {
+        run_workspace(&self.state.config, &params).await
+    }
+}
+
+/// Execute a workspace action against the configured VFS root.
+pub async fn run_workspace(config: &Config, params: &WorkspaceParams) -> String {
+    let vfs = VirtualFs::new(config.vfs_root.clone());
+    let store = ResourceStore::new(vfs.root());
+
+    match params.action.as_str() {
+            // Virtual filesystem
+            "list" => vfs_list(&vfs, params.uri.as_deref().unwrap_or("")),
+            "tree" => vfs_tree(
+                &vfs,
+                params.uri.as_deref().unwrap_or(""),
+                params.max_depth.unwrap_or(3),
+            ),
+            "read" => vfs_read(&vfs, params),
+            "write" => vfs_write(&vfs, params),
+            "glob" => vfs_glob(&vfs, params),
+            "grep" => vfs_grep(&vfs, params),
+            "find" => vfs_find(&vfs, params),
+            // Resources
+            "ingest" => workspace_ingest(&vfs, &store, params).await,
+            "resources" => resources_list(&store),
+            "watches" => watches_list(&store),
+            "cancel_watch" => cancel_watch(&store, params),
+            "refresh" => refresh_due(&vfs, &store).await,
+            // Skills
+            "skills" => skills_list(&vfs),
+            "skill" => skills_load(&vfs, params),
+            "skill_search" => skills_search(&vfs, params),
+            // Peers
+            "peers" => peers_list(&vfs),
+            "peer_get" => peers_get(&vfs, params),
+            "peer_set" => peers_set(&vfs, params),
+            "peer_delete" => peers_delete(&vfs, params),
+            "peer_classify" => peers_classify(params),
+            other => status(
+                "❌",
+                "Error",
+                &format!(
+                    "invalid action: '{other}'. Use 'list', 'tree', 'read', 'write', \
+                     'glob', 'grep', 'find', 'ingest', 'resources', 'watches', \
+                     'cancel_watch', 'refresh', 'skills', 'skill', 'skill_search', \
+                     'peers', 'peer_get', 'peer_set', 'peer_delete', or 'peer_classify'"
+                ),
+            ),
+        }
+}
+
+fn require<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, String> {
+    value
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("'{name}' is required"))
+}
+
+fn vfs_list(vfs: &VirtualFs, uri: &str) -> String {
+    match vfs.list(uri) {
+        Ok(entries) if entries.is_empty() => status("ℹ️", "Empty", "no entries"),
+        Ok(entries) => entries
+            .iter()
+            .map(|e| {
+                if e.is_dir {
+                    format!("d {}", e.path)
+                } else {
+                    format!("f {} ({})", e.path, e.size)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn vfs_tree(vfs: &VirtualFs, uri: &str, max_depth: usize) -> String {
+    match vfs.tree(uri, max_depth) {
+        Ok(entries) if entries.is_empty() => status("ℹ️", "Empty", "no entries"),
+        Ok(entries) => entries
+            .iter()
+            .map(|e| {
+                if e.is_dir {
+                    format!("d {}", e.path)
+                } else {
+                    format!("f {} ({})", e.path, e.size)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn vfs_read(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let uri = match require(params.uri.as_deref().or(params.path.as_deref()), "uri") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match vfs.read(uri) {
+        Ok(content) => content,
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn vfs_write(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let uri = match require(params.uri.as_deref().or(params.path.as_deref()), "uri") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    let content = params.content.as_deref().unwrap_or("");
+    match vfs.write(uri, content) {
+        Ok(()) => status("✅", "Written", &format!("wrote {} bytes to {uri}", content.len())),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn vfs_glob(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let pattern = match require(params.pattern.as_deref(), "pattern") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match vfs.glob(pattern) {
+        Ok(paths) if paths.is_empty() => status("ℹ️", "No matches", "no files matched"),
+        Ok(paths) => paths.join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn vfs_grep(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let pattern = match require(params.pattern.as_deref(), "pattern") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    let uri = params.uri.as_deref().unwrap_or("");
+    match vfs.grep(pattern, uri) {
+        Ok(matches) if matches.is_empty() => status("ℹ️", "No matches", "no lines matched"),
+        Ok(matches) => matches
+            .iter()
+            .map(|m| format!("{}:{}: {}", m.path, m.line, m.text))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn vfs_find(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let query = params
+        .query
+        .as_deref()
+        .or(params.pattern.as_deref())
+        .unwrap_or("");
+    if query.is_empty() {
+        return status("❌", "Error", "'query' is required");
+    }
+    let uri = params.uri.as_deref().unwrap_or("");
+    match vfs.find(query, uri) {
+        Ok(paths) if paths.is_empty() => status("ℹ️", "No matches", "no files matched"),
+        Ok(paths) => paths.join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+async fn workspace_ingest(
+    vfs: &VirtualFs,
+    store: &ResourceStore,
+    params: &WorkspaceParams,
+) -> String {
+    let source = match require(
+        params.source.as_deref().or(params.path.as_deref()),
+        "source",
+    ) {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    let opts = IngestOptions {
+        to: params.to.clone(),
+        description: params.description.clone().unwrap_or_default(),
+        tags: params.tags.clone().unwrap_or_default(),
+        site: params.site.unwrap_or(false),
+        watch_interval: params.watch_interval.unwrap_or(0.0),
+    };
+    let record = match resources::ingest(vfs, source, &opts).await {
+        Ok(r) => r,
+        Err(e) => return status("❌", "Error", &e.to_string()),
+    };
+    if let Err(e) = store.upsert(record.clone()) {
+        return status("❌", "Error", &e.to_string());
+    }
+    status(
+        "✅",
+        "Ingested",
+        &format!("{} ({})", record.uri, record.kind),
+    )
+}
+
+fn resources_list(store: &ResourceStore) -> String {
+    match store.list() {
+        Ok(records) if records.is_empty() => status("ℹ️", "No resources", "no resources ingested"),
+        Ok(records) => records
+            .iter()
+            .map(|r| format!("{} [{}] {}", r.uri, r.kind, r.description))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn watches_list(store: &ResourceStore) -> String {
+    match store.list_watches() {
+        Ok(records) if records.is_empty() => status("ℹ️", "No watches", "no watched resources"),
+        Ok(records) => records
+            .iter()
+            .map(|r| format!("{} (every {}m)", r.uri, r.watch_interval))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn cancel_watch(store: &ResourceStore, params: &WorkspaceParams) -> String {
+    let uri = match require(params.uri.as_deref(), "uri") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match store.cancel_watch(uri) {
+        Ok(true) => status("✅", "Cancelled", &format!("watch removed for {uri}")),
+        Ok(false) => status("ℹ️", "Not found", &format!("no active watch for {uri}")),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+async fn refresh_due(vfs: &VirtualFs, store: &ResourceStore) -> String {
+    let now = chrono::Utc::now().timestamp();
+    match resources::refresh_due(vfs, store, now).await {
+        Ok(refreshed) if refreshed.is_empty() => {
+            status("ℹ️", "Nothing due", "no resources need refresh")
+        }
+        Ok(refreshed) => {
+            let lines: Vec<String> = refreshed.iter().map(|r| r.uri.clone()).collect();
+            status("✅", "Refreshed", &lines.join("\n"))
+        }
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn skills_list(vfs: &VirtualFs) -> String {
+    let skills = SkillStore::new(vfs.root().join("skills"));
+    match skills.list() {
+        Ok(list) if list.is_empty() => status("ℹ️", "No skills", "no skills installed"),
+        Ok(list) => list
+            .iter()
+            .map(|s| format!("{}: {}", s.name, s.description))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn skills_load(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let name = match require(params.name.as_deref().or(params.query.as_deref()), "name") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    let skills = SkillStore::new(vfs.root().join("skills"));
+    match skills.load(name) {
+        Ok(skill) => format!(
+            "# {}\n\n{}\n\n{}",
+            skill.name, skill.description, skill.content
+        ),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn skills_search(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let query = params.query.as_deref().unwrap_or("");
+    let limit = params.limit.unwrap_or(10);
+    let skills = SkillStore::new(vfs.root().join("skills"));
+    match skills.search(query, limit) {
+        Ok(list) if list.is_empty() => status("ℹ️", "No matches", "no skills matched"),
+        Ok(list) => list
+            .iter()
+            .map(|s| format!("{}: {}", s.name, s.description))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn peer_store(vfs: &VirtualFs) -> PeerStore {
+    PeerStore::new(vfs.root().join(".meta").join("peers.json"))
+}
+
+fn peers_list(vfs: &VirtualFs) -> String {
+    match peer_store(vfs).list() {
+        Ok(list) if list.is_empty() => status("ℹ️", "No peers", "no peers registered"),
+        Ok(list) => list
+            .iter()
+            .map(|p| format!("{} [{}] {}", p.peer_id, p.namespace, p.description))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn peers_get(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let peer_id = match require(params.peer_id.as_deref().or(params.name.as_deref()), "peer_id") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match peer_store(vfs).get(peer_id) {
+        Ok(Some(p)) => format!("{} [{}] {}", p.peer_id, p.namespace, p.description),
+        Ok(None) => status("❌", "Error", &format!("peer not found: {peer_id}")),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn peers_set(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let peer_id = match require(params.peer_id.as_deref().or(params.name.as_deref()), "peer_id") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    let record = PeerRecord {
+        peer_id: peer_id.to_string(),
+        namespace: params.namespace.clone().unwrap_or_default(),
+        description: params.description.clone().unwrap_or_default(),
+    };
+    match peer_store(vfs).set(record) {
+        Ok(()) => status("✅", "Saved", &format!("peer saved: {peer_id}")),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn peers_delete(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let peer_id = match require(params.peer_id.as_deref().or(params.name.as_deref()), "peer_id") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match peer_store(vfs).delete(peer_id) {
+        Ok(true) => status("✅", "Deleted", &format!("peer deleted: {peer_id}")),
+        Ok(false) => status("❌", "Error", &format!("peer not found: {peer_id}")),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn peers_classify(params: &WorkspaceParams) -> String {
+    let uri = match require(params.uri.as_deref(), "uri") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match peers::classify_uri(uri) {
+        Ok(ns) => format!(
+            "uri: {}\nscope: {}\nowner: {}\npeer: {}\ncontent_type: {}",
+            ns.uri,
+            ns.scope,
+            ns.owner_user_id.as_deref().unwrap_or("-"),
+            ns.peer_id.as_deref().unwrap_or("-"),
+            ns.content_type
+        ),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::config::Config;
+    use crate::memory_blocks::MemoryBlockStore;
+    use crate::server::state::AppState;
+    use crate::server::{McpServer, WorkspaceParams};
+
+    fn server_with_root(root: &std::path::Path) -> McpServer {
+        let config = Config {
+            search_root: root.to_path_buf(),
+            db_path: root.join("index.sqlite"),
+            cache_dir: root.to_path_buf(),
+            vfs_root: root.join("vfs"),
+            embedding_model: "test-model".to_string(),
+            embedding_base_url: "http://localhost:11434/v1".to_string(),
+            use_reranker: false,
+            memory_max_entries: 2000,
+            memory_max_bytes: 10_485_760,
+            memory_purge_grace_days: 30,
+            maintenance_interval_minutes: 30,
+        };
+        let store = MemoryBlockStore::in_memory().expect("in-memory store");
+        McpServer::new(Arc::new(AppState::new(config, store)))
+    }
+
+    fn params(action: &str) -> WorkspaceParams {
+        WorkspaceParams {
+            action: action.to_string(),
+            uri: None,
+            path: None,
+            content: None,
+            pattern: None,
+            query: None,
+            source: None,
+            to: None,
+            description: None,
+            tags: None,
+            site: None,
+            watch_interval: None,
+            max_depth: None,
+            limit: None,
+            name: None,
+            peer_id: None,
+            namespace: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_vfs_write_read_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server_with_root(dir.path());
+
+        let mut write = params("write");
+        write.uri = Some("notes/a.md".to_string());
+        write.content = Some("# Hello\nbody".to_string());
+        let out = server.handle_workspace(write).await;
+        assert!(out.contains("✅"), "got: {out}");
+
+        let mut read = params("read");
+        read.uri = Some("notes/a.md".to_string());
+        let out = server.handle_workspace(read).await;
+        assert_eq!(out, "# Hello\nbody");
+
+        let mut list = params("list");
+        list.uri = Some("notes".to_string());
+        let out = server.handle_workspace(list).await;
+        assert!(out.contains("f notes/a.md"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn workspace_skills_list_and_load() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server_with_root(dir.path());
+        let skill_dir = dir.path().join("vfs/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo skill\n---\n\n# Demo\nbody",
+        )
+        .unwrap();
+
+        let out = server.handle_workspace(params("skills")).await;
+        assert!(out.contains("demo: demo skill"), "got: {out}");
+
+        let mut load = params("skill");
+        load.name = Some("demo".to_string());
+        let out = server.handle_workspace(load).await;
+        assert!(out.contains("# Demo"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn workspace_peers_set_get_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server_with_root(dir.path());
+
+        let mut set = params("peer_set");
+        set.peer_id = Some("peer-1".to_string());
+        set.namespace = Some("resources".to_string());
+        set.description = Some("worker".to_string());
+        let out = server.handle_workspace(set).await;
+        assert!(out.contains("✅"), "got: {out}");
+
+        let mut get = params("peer_get");
+        get.peer_id = Some("peer-1".to_string());
+        let out = server.handle_workspace(get).await;
+        assert!(out.contains("peer-1 [resources] worker"), "got: {out}");
+
+        let out = server.handle_workspace(params("peers")).await;
+        assert!(out.contains("peer-1"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn workspace_resources_ingest_local_and_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server_with_root(dir.path());
+        let src = dir.path().join("source.txt");
+        std::fs::write(&src, "hello resource").unwrap();
+
+        let mut ingest = params("ingest");
+        ingest.source = Some(src.to_string_lossy().into_owned());
+        ingest.description = Some("local file".to_string());
+        let out = server.handle_workspace(ingest).await;
+        assert!(out.contains("✅"), "got: {out}");
+
+        let out = server.handle_workspace(params("resources")).await;
+        assert!(out.contains("local file"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn workspace_invalid_action() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server_with_root(dir.path());
+        let out = server.handle_workspace(params("bogus")).await;
+        assert!(out.contains("invalid action"), "got: {out}");
+    }
+}

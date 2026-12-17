@@ -147,6 +147,7 @@ mod tests {
             search_root: dir.to_path_buf(),
             db_path: dir.join("index.sqlite"),
             cache_dir: dir.to_path_buf(),
+            vfs_root: dir.join("vfs"),
             embedding_model: "test-model".to_string(),
             embedding_base_url: "http://localhost:11434/v1".to_string(),
             use_reranker: false,
