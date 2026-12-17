@@ -28,8 +28,8 @@ pub struct SearchArgs {
     #[arg(long, default_value = "")]
     pub query: String,
 
-    /// Collection to search: "memory", "documents", or "all".
-    #[arg(long, default_value = "memory")]
+    /// Collection to search: "memory", "documents", or "all" (default).
+    #[arg(long, default_value = "all")]
     pub collection: String,
 
     /// Search mode: bm25, relevance, fts, semantic, hybrid (default), expanded.
@@ -314,13 +314,13 @@ mod tests {
     }
 
     #[test]
-    fn search_default_collection_is_memory() {
+    fn search_default_collection_is_all() {
         use crate::cli::Cli;
         use clap::Parser;
         let cli = Cli::try_parse_from(["openkb", "search", "--query", "test"]).unwrap();
         match cli.command {
             crate::cli::Commands::Search(ref args) => {
-                assert_eq!(args.collection, "memory");
+                assert_eq!(args.collection, "all");
                 assert_eq!(args.resolved_query(), "test");
             }
             _ => panic!("expected Search"),

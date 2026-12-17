@@ -151,7 +151,7 @@ mod tests {
         match cli.command {
             Commands::Search(ref args) => {
                 assert_eq!(args.query, "test");
-                assert_eq!(args.collection, "memory");
+                assert_eq!(args.collection, "all");
                 assert_eq!(args.limit, 5);
             }
             other => panic!("expected Search, got {other:?}"),
