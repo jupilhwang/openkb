@@ -107,7 +107,7 @@ impl Config {
             .unwrap_or_else(|_| embedding_base_url.clone());
 
         let rerank_model = env::var("OPENKB_RERANK_MODEL")
-            .unwrap_or_else(|_| "Qwen3-Reranker-0.6B-4bit".into());
+            .unwrap_or_else(|_| "hs-rerank-1".into());
 
         let query_expansion_base_url = env::var("OPENKB_QUERY_EXPANSION_BASE_URL")
             .unwrap_or_else(|_| embedding_base_url.clone());
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(cfg.embedding_query_prefix, "task: search result | query: ");
         assert_eq!(cfg.embedding_base_url, "http://127.0.0.1:8001/v1");
         assert_eq!(cfg.rerank_base_url, "http://127.0.0.1:8001/v1");
-        assert_eq!(cfg.rerank_model, "Qwen3-Reranker-0.6B-4bit");
+        assert_eq!(cfg.rerank_model, "hs-rerank-1");
         assert_eq!(
             cfg.query_expansion_model,
             "qmd-query-expansion-1.7B-mlx-mixed-4-6"

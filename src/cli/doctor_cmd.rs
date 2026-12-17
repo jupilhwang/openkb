@@ -313,7 +313,7 @@ mod tests {
             embedding_model: "embeddinggemma-300m-bf16".to_string(),
             embedding_base_url: "http://127.0.0.1:1/v1".to_string(),
             rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
-            rerank_model: "Qwen3-Reranker-0.6B-4bit".to_string(),
+            rerank_model: "hs-rerank-1".to_string(),
             query_expansion_base_url: "http://127.0.0.1:1/v1".to_string(),
             query_expansion_model: "qmd-query-expansion-1.7B-mlx-mixed-4-6".to_string(),
             query_expansion_enabled: false,
