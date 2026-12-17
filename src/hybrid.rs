@@ -595,6 +595,13 @@ mod tests {
     }
 
     #[test]
+    fn find_min_span_multibyte_terms() {
+        let content = "수출입은행 미팅 자료, 수출입은행 회의";
+        assert!(find_min_span(content, &["수출입은행", "미팅"]).is_some());
+        assert!(find_min_span(content, &["은", "행"]).is_some());
+    }
+
+    #[test]
     fn find_min_span_missing_term() {
         let content = "the quick brown fox";
         let span = find_min_span(content, &["quick", "elephant"]);
