@@ -443,44 +443,6 @@ fn sanitize_path(path: &str) -> String {
         .join("/")
 }
 
-fn page_rel_path(dir_rel: &str, url: &str, is_root: bool) -> String {
-    if is_root {
-        return format!("{dir_rel}/index.html");
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    let path = path.trim_matches('/');
-    if path.is_empty() {
-        return format!("{dir_rel}/index.html");
-    }
-    let mut safe = sanitize_path(path);
-    if !safe.contains('.') {
-        safe.push_str(".html");
-    }
-    format!("{dir_rel}/{safe}")
-}
-
-fn default_page_name(url: &str) -> String {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
-    let path = path.split(['?', '#']).next().unwrap_or("").trim_matches('/');
-    if path.is_empty() {
-        return "index.html".to_string();
-    }
-    let mut safe = sanitize_path(path);
-    if !safe.contains('.') {
-        safe.push_str(".html");
-    }
-    safe
-}
-
 fn resolve_link(base: &str, href: &str) -> Option<String> {
     let href = href.trim();
     if href.is_empty()
@@ -517,10 +479,6 @@ fn extract_links(base: &str, html: &str) -> Vec<String> {
         .filter_map(|cap| cap.get(1))
         .filter_map(|m| resolve_link(base, m.as_str()))
         .collect()
-}
-
-fn normalize_url(url: &str) -> String {
-    url.split('#').next().unwrap_or(url).to_string()
 }
 
 fn crawl_options_from(opts: &IngestOptions) -> crawl::CrawlOptions {

@@ -306,10 +306,6 @@ pub fn format_crawled_page(doc: &HtmlDoc, url: &str, canonical: &str, descriptio
     out
 }
 
-fn html_title_fallback(html: &str) -> String {
-    extract_html(html, "").title
-}
-
 struct RobotsCache {
     by_origin: HashMap<String, RobotsRules>,
 }
@@ -522,33 +518,6 @@ pub async fn crawl_site(
         skipped_unchanged: skipped,
         removed,
     })
-}
-
-pub async fn fetch_feed_urls(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<Option<(Vec<String>, String)>, ResourceError> {
-    let resp = client.get(url).send().await?;
-    if !resp.status().is_success() {
-        return Ok(None);
-    }
-    let body = resp.text().await?;
-    if is_sitemap(&body) {
-        return Ok(Some((parse_sitemap_urls(&body), "sitemap".to_string())));
-    }
-    if is_feed(&body) {
-        return Ok(Some((parse_feed_urls(&body, url), "feed".to_string())));
-    }
-    Ok(None)
-}
-
-pub fn title_or_fallback(html: &str, url: &str) -> String {
-    let t = html_title_fallback(html);
-    if t.is_empty() {
-        url.to_string()
-    } else {
-        t
-    }
 }
 
 #[cfg(test)]
