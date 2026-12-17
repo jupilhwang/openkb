@@ -107,56 +107,10 @@ impl HybridSearch {
             apply_proximity_boost(&mut fused, &query_terms, documents);
         }
 
-        // Reranking with rank-aware blending
-        if let Some(ref reranker) = self.reranker {
-            if reranker.is_enabled() {
-                let passages: Vec<RerankPassage> = fused
-                    .iter()
-                    .take(RERANK_TOP_N)
-                    .map(|r| RerankPassage {
-                        id: r.id.clone(),
-                        text: documents
-                            .get(&r.id)
-                            .map(|d| d.content.clone())
-                            .unwrap_or_default(),
-                        score: r.score,
-                    })
-                    .collect();
-                let reranked = reranker.rerank(query, &passages, limit).await;
-                let score_map: HashMap<String, f64> = reranked.into_iter().collect();
-                let max_original = fused
-                    .iter()
-                    .map(|r| r.score)
-                    .fold(0.0_f64, f64::max)
-                    .max(1e-9);
-                fused.retain(|r| score_map.contains_key(&r.id));
-                let mut ranked: Vec<(usize, HybridResult)> = fused
-                    .into_iter()
-                    .map(|mut r| {
-                        let rank = passages
-                            .iter()
-                            .position(|p| p.id == r.id)
-                            .unwrap_or(usize::MAX - 1);
-                        if let Some(&new_score) = score_map.get(&r.id) {
-                            r.rerank_score = new_score;
-                            let normalized_original = r.score / max_original;
-                            r.score = blend_rerank_score(normalized_original, new_score, rank);
-                        }
-                        (rank, r)
-                    })
-                    .collect();
-                ranked.sort_by(|a, b| {
-                    b.1.score
-                        .partial_cmp(&a.1.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                fused = ranked.into_iter().map(|(_, r)| r).collect();
-            }
-        }
+        self.apply_rerank(&mut fused, query, limit, documents).await;
 
         fused.truncate(limit);
 
-        // Add snippets
         for r in &mut fused {
             if let Some(doc) = documents.get(&r.id) {
                 r.snippet = Some(extract_snippet(&doc.content, query, SNIPPET_MAX_LEN));
@@ -165,6 +119,187 @@ impl HybridSearch {
 
         Ok(fused)
     }
+
+    async fn apply_rerank(
+        &self,
+        fused: &mut Vec<HybridResult>,
+        query: &str,
+        limit: usize,
+        documents: &HashMap<String, Document>,
+    ) {
+        let Some(ref reranker) = self.reranker else {
+            return;
+        };
+        if !reranker.is_enabled() {
+            return;
+        }
+        let passages: Vec<RerankPassage> = fused
+            .iter()
+            .take(RERANK_TOP_N)
+            .map(|r| RerankPassage {
+                id: r.id.clone(),
+                text: documents
+                    .get(&r.id)
+                    .map(|d| d.content.clone())
+                    .unwrap_or_default(),
+                score: r.score,
+            })
+            .collect();
+        let reranked = reranker.rerank(query, &passages, limit).await;
+        let score_map: HashMap<String, f64> = reranked.into_iter().collect();
+        let max_original = fused
+            .iter()
+            .map(|r| r.score)
+            .fold(0.0_f64, f64::max)
+            .max(1e-9);
+        let mut ranked: Vec<HybridResult> = fused
+            .drain(..)
+            .filter(|r| score_map.contains_key(&r.id))
+            .map(|mut r| {
+                let rank = passages
+                    .iter()
+                    .position(|p| p.id == r.id)
+                    .unwrap_or(usize::MAX - 1);
+                if let Some(&new_score) = score_map.get(&r.id) {
+                    r.rerank_score = new_score;
+                    let normalized_original = r.score / max_original;
+                    r.score = blend_rerank_score(normalized_original, new_score, rank);
+                }
+                r
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        *fused = ranked;
+    }
+
+    /// Expanded search: original (2x) + variants across BM25 and vector lists,
+    /// fused with weighted RRF, then reranked.
+    pub async fn search_expanded(
+        &self,
+        conn: &std::sync::Arc<tokio::sync::Mutex<rusqlite::Connection>>,
+        query: &str,
+        expansion: &crate::query_expansion::QueryExpansion,
+        limit: usize,
+        documents: &HashMap<String, Document>,
+    ) -> Result<Vec<HybridResult>> {
+        let n = (limit * 10).clamp(50, 200);
+        let lex_variants: Vec<String> = if expansion.lex.is_empty() {
+            expansion.vec.clone()
+        } else {
+            expansion.lex.clone()
+        };
+        let vec_variants: Vec<String> = if expansion.vec.is_empty() {
+            expansion.lex.clone()
+        } else {
+            expansion.vec.clone()
+        };
+
+        let mut bm25_lists: Vec<Vec<SearchResult>> = Vec::new();
+        if let Some(bm25) = &self.bm25 {
+            let tokens: Vec<String> = query.split_whitespace().map(String::from).collect();
+            bm25_lists.push(bm25.search(&tokens, n));
+            for variant in &lex_variants {
+                let tokens: Vec<String> = variant.split_whitespace().map(String::from).collect();
+                bm25_lists.push(bm25.search(&tokens, n));
+            }
+        }
+
+        let mut semantic_lists: Vec<Vec<SearchResult>> = Vec::new();
+        if let Some(semantic) = &self.semantic {
+            let queries = std::iter::once(query.to_string())
+                .chain(vec_variants.iter().cloned())
+                .chain(expansion.hyde.iter().cloned());
+            for q in queries {
+                if let Some(emb) = semantic.embed_query(&q).await {
+                    let db = conn.lock().await;
+                    if let Ok(r) = semantic.search_with_embedding(&db, &emb, n) {
+                        semantic_lists.push(r);
+                    }
+                }
+            }
+        }
+
+        let bm25_weighted: Vec<(&[SearchResult], f64)> = bm25_lists
+            .iter()
+            .enumerate()
+            .map(|(i, list)| (list.as_slice(), if i == 0 { 2.0 } else { 1.0 }))
+            .collect();
+        let semantic_weighted: Vec<(&[SearchResult], f64)> = semantic_lists
+            .iter()
+            .enumerate()
+            .map(|(i, list)| (list.as_slice(), if i == 0 { 2.0 } else { 1.0 }))
+            .collect();
+
+        let mut fused = rrf_fusion_expanded(&bm25_weighted, &semantic_weighted);
+
+        let query_terms: Vec<&str> = query.split_whitespace().collect();
+        if query_terms.len() >= 2 && !fused.is_empty() {
+            apply_proximity_boost(&mut fused, &query_terms, documents);
+        }
+
+        self.apply_rerank(&mut fused, query, limit, documents).await;
+
+        fused.truncate(limit);
+        for r in &mut fused {
+            if let Some(doc) = documents.get(&r.id) {
+                r.snippet = Some(extract_snippet(&doc.content, query, SNIPPET_MAX_LEN));
+            }
+        }
+        Ok(fused)
+    }
+}
+
+/// Weighted RRF fusion across lexical (BM25) and semantic result lists.
+pub fn rrf_fusion_expanded(
+    bm25_lists: &[(&[SearchResult], f64)],
+    semantic_lists: &[(&[SearchResult], f64)],
+) -> Vec<HybridResult> {
+    let mut rrf_scores: HashMap<String, f64> = HashMap::new();
+    let mut bm25_scores: HashMap<String, f64> = HashMap::new();
+    let mut semantic_scores: HashMap<String, f64> = HashMap::new();
+
+    for (list, weight) in bm25_lists {
+        for (rank, r) in list.iter().enumerate() {
+            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
+                weight / (RRF_K + rank as f64 + 1.0);
+            let entry = bm25_scores.entry(r.id.clone()).or_insert(r.score);
+            if r.score > *entry {
+                *entry = r.score;
+            }
+        }
+    }
+    for (list, weight) in semantic_lists {
+        for (rank, r) in list.iter().enumerate() {
+            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
+                weight / (RRF_K + rank as f64 + 1.0);
+            let entry = semantic_scores.entry(r.id.clone()).or_insert(r.score);
+            if r.score > *entry {
+                *entry = r.score;
+            }
+        }
+    }
+
+    let mut ranked: Vec<(String, f64)> = rrf_scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    ranked
+        .into_iter()
+        .map(|(id, score)| HybridResult {
+            bm25_score: *bm25_scores.get(&id).unwrap_or(&0.0),
+            fts5_score: 0.0,
+            semantic_score: *semantic_scores.get(&id).unwrap_or(&0.0),
+            rerank_score: 0.0,
+            snippet: None,
+            id,
+            score,
+            content: String::new(),
+            path: String::new(),
+        })
+        .collect()
 }
 
 /// Apply Reciprocal Rank Fusion across multiple result lists.
@@ -406,6 +541,48 @@ mod tests {
         let content = "the quick brown fox";
         let span = find_min_span(content, &["quick", "elephant"]);
         assert!(span.is_none());
+    }
+
+    #[test]
+    fn weighted_rrf_boosts_original_query() {
+        let original = vec![SearchResult {
+            id: "d1".into(),
+            score: 1.0,
+            content: String::new(),
+            path: String::new(),
+        }];
+        let variant = vec![SearchResult {
+            id: "d2".into(),
+            score: 1.0,
+            content: String::new(),
+            path: String::new(),
+        }];
+        let bm25 = vec![(original.as_slice(), 2.0), (variant.as_slice(), 1.0)];
+        let fused = rrf_fusion_expanded(&bm25, &[]);
+        assert_eq!(fused[0].id, "d1");
+        assert!((fused[0].score - 2.0 / (RRF_K + 1.0)).abs() < 1e-10);
+        assert!((fused[1].score - 1.0 / (RRF_K + 1.0)).abs() < 1e-10);
+    }
+
+    #[test]
+    fn weighted_rrf_combines_lexical_and_semantic() {
+        let bm25 = vec![SearchResult {
+            id: "d1".into(),
+            score: 5.0,
+            content: String::new(),
+            path: String::new(),
+        }];
+        let sem = vec![SearchResult {
+            id: "d1".into(),
+            score: 0.8,
+            content: String::new(),
+            path: String::new(),
+        }];
+        let fused = rrf_fusion_expanded(&[(bm25.as_slice(), 2.0)], &[(sem.as_slice(), 2.0)]);
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].bm25_score, 5.0);
+        assert_eq!(fused[0].semantic_score, 0.8);
+        assert!((fused[0].score - 4.0 / (RRF_K + 1.0)).abs() < 1e-10);
     }
 
     #[test]

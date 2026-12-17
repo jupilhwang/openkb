@@ -173,8 +173,11 @@ impl McpServer {
                 None => self.bm25_search_docs(query, limit, &filtered).await,
             },
             SearchMode::Hybrid => {
-                let _ = expand;
-                match self.hybrid_search_docs(query, limit, &filtered).await {
+                let expand_active = expand || self.state.config.query_expansion_enabled;
+                match self
+                    .hybrid_search_docs(query, limit, &filtered, expand_active)
+                    .await
+                {
                     Some(r) => r,
                     None => self.bm25_search_docs(query, limit, &filtered).await,
                 }
@@ -264,6 +267,7 @@ impl McpServer {
         query: &str,
         limit: usize,
         docs: &HashMap<String, Document>,
+        expand: bool,
     ) -> Option<Vec<ScoredDocument>> {
         let db = self.state.doc_db.clone()?;
         let cfg = &self.state.config;
@@ -287,7 +291,25 @@ impl McpServer {
             None
         };
         let engine = HybridSearch::new(fts5, Some(semantic), bm25, reranker, None);
-        let results = engine.search(&db, query, limit, docs).await.ok()?;
+        let expanded_results = if expand {
+            let expander = crate::query_expansion::QueryExpander::new(
+                &cfg.query_expansion_base_url,
+                &cfg.query_expansion_model,
+                resolve_api_key(&cfg.query_expansion_base_url),
+            );
+            match expander.expand(query).await {
+                Some(exp) if !exp.is_empty() => {
+                    engine.search_expanded(&db, query, &exp, limit, docs).await.ok()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let results = match expanded_results {
+            Some(r) => r,
+            None => engine.search(&db, query, limit, docs).await.ok()?,
+        };
         let out: Vec<ScoredDocument> = results
             .into_iter()
             .filter_map(|r| hybrid_result_to_scored(r, query, docs))
@@ -630,6 +652,14 @@ mod tests {
         let (_dir, server) = test_server();
         seed_docs(&server).await;
         let out = server.handle_search(search_params("semantic")).await;
+        assert!(out.contains("d1"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn expanded_mode_degrades_to_normal_search() {
+        let (_dir, server) = test_server();
+        seed_docs(&server).await;
+        let out = server.handle_search(search_params("expanded")).await;
         assert!(out.contains("d1"), "got: {out}");
     }
 
