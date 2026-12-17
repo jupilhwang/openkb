@@ -167,12 +167,19 @@ fn search_memory(
     Ok(())
 }
 
+/// Documents under `SEARCH_ROOT` plus ingested VFS resources (what the daemon indexes).
+fn collect_documents(config: &Config) -> Vec<Document> {
+    let mut docs = FileIndexer::new(config.search_root.clone()).index();
+    docs.extend(crate::indexer::index_vfs_resources(&config.vfs_root));
+    docs
+}
+
 fn search_documents(config: &Config, args: &SearchArgs, json_output: bool) -> anyhow::Result<()> {
     let query = args.resolved_query();
     if query.trim().is_empty() {
         anyhow::bail!("query is required (pass --query or a positional query)");
     }
-    let docs = FileIndexer::new(config.search_root.clone()).index();
+    let docs = collect_documents(config);
     let mut bm25 = BM25Search::new();
     for doc in &docs {
         bm25.add_document(&doc.id, &tokenize(&doc.content));
