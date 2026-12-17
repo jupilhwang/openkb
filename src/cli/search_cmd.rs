@@ -406,9 +406,42 @@ mod tests {
             memory_max_bytes: 10_485_760,
             memory_purge_grace_days: 30,
             maintenance_interval_minutes: 30,
+            embedding_query_prefix: String::new(),
         };
         let a = args("hybrid", "documents");
         assert!(search_documents(&cfg, &a, true).is_ok());
+    }
+
+    #[test]
+    fn collect_documents_includes_ingested_vfs_resources() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let res = dir.path().join("vfs/resources/upnote");
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::write(res.join("n.md"), "삼성증권 계좌 메모").unwrap();
+        let cfg = Config {
+            search_root: root,
+            vfs_root: dir.path().join("vfs"),
+            db_path: dir.path().join("index.sqlite"),
+            cache_dir: dir.path().to_path_buf(),
+            embedding_model: "m".to_string(),
+            embedding_base_url: "http://127.0.0.1:1/v1".to_string(),
+            rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
+            rerank_model: "r".to_string(),
+            query_expansion_base_url: "http://127.0.0.1:1/v1".to_string(),
+            query_expansion_model: "e".to_string(),
+            query_expansion_enabled: false,
+            use_reranker: false,
+            memory_max_entries: 2000,
+            memory_max_bytes: 10_485_760,
+            memory_purge_grace_days: 30,
+            maintenance_interval_minutes: 30,
+            embedding_query_prefix: String::new(),
+        };
+        let docs = collect_documents(&cfg);
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].content.contains("삼성증권"));
     }
 
     #[test]

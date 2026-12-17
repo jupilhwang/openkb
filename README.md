@@ -30,7 +30,7 @@ Defaults target a local omlx server at `http://127.0.0.1:8001/v1`; the bearer ke
 
 | Purpose | Default model | Env overrides |
 | --- | --- | --- |
-| Embedding | `Qwen3-Embedding-0.6B-bf16` (1024-dim) | `OPENKB_EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `OPENAI_BASE_URL` |
+| Embedding | `embeddinggemma-300m-bf16` (768-dim; queries get the `task: search result | query: ` prompt) | `OPENKB_EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `OPENKB_EMBEDDING_QUERY_PREFIX`, `OPENAI_BASE_URL` |
 | Reranker (`POST /rerank`) | `Qwen3-Reranker-0.6B-4bit` | `OPENKB_RERANK_BASE_URL`, `OPENKB_RERANK_MODEL` |
 | Query expansion (`POST /chat/completions`) | `qmd-query-expansion-1.7B-mlx-mixed-4-6` | `OPENKB_QUERY_EXPANSION_BASE_URL`, `OPENKB_QUERY_EXPANSION_MODEL`, `OPENKB_QUERY_EXPANSION=1` |
 

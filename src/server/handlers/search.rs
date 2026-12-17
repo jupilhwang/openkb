@@ -265,7 +265,8 @@ impl McpServer {
         let cfg = &self.state.config;
         let client = OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
             .with_api_key(resolve_api_key(&cfg.embedding_base_url));
-        let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model));
+        let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model))
+            .with_query_prefix(cfg.embedding_query_prefix.clone());
         let query_emb = semantic.embed_query(query).await?;
         let conn_guard = db.lock().await;
         let results = semantic
@@ -314,7 +315,8 @@ impl McpServer {
         let client =
             OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
                 .with_api_key(key);
-        let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model));
+        let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model))
+            .with_query_prefix(cfg.embedding_query_prefix.clone());
         let reranker = if cfg.use_reranker {
             Some(Reranker::http(
                 &cfg.rerank_base_url,
@@ -677,7 +679,7 @@ mod tests {
             db_path: dir.path().join("index.sqlite"),
             cache_dir: dir.path().to_path_buf(),
             vfs_root: dir.path().join("vfs"),
-            embedding_model: "Qwen3-Embedding-0.6B-bf16".to_string(),
+            embedding_model: "embeddinggemma-300m-bf16".to_string(),
             embedding_base_url: "http://127.0.0.1:1/v1".to_string(),
             rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
             rerank_model: "r".to_string(),
@@ -689,6 +691,7 @@ mod tests {
             memory_max_bytes: 10_485_760,
             memory_purge_grace_days: 30,
             maintenance_interval_minutes: 30,
+            embedding_query_prefix: String::new(),
         };
         let conn = crate::server::open_doc_db(&config.db_path, &config.embedding_model).unwrap();
         let state = AppState::new(config, MemoryBlockStore::in_memory().unwrap()).with_doc_db(conn);

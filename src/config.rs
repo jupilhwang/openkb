@@ -21,7 +21,7 @@ pub struct Config {
     pub cache_dir: PathBuf,
     /// Root directory for the virtual filesystem (resources, skills, peers).
     pub vfs_root: PathBuf,
-    /// Embedding model name (e.g. "Qwen3-Embedding-0.6B-bf16").
+    /// Embedding model name (e.g. "embeddinggemma-300m-bf16").
     pub embedding_model: String,
     /// Base URL for the OpenAI-compatible embedding API.
     pub embedding_base_url: String,
@@ -45,6 +45,18 @@ pub struct Config {
     pub memory_purge_grace_days: u64,
     /// Interval (minutes) between maintenance runs.
     pub maintenance_interval_minutes: u64,
+    /// Text prepended to query strings before embedding (e.g. EmbeddingGemma's
+    /// `task: search result | query: `). Documents are not prefixed.
+    pub embedding_query_prefix: String,
+}
+
+/// EmbeddingGemma expects a task prompt on queries; other models get none.
+fn default_query_prefix(model: &str) -> &'static str {
+    if model.to_lowercase().contains("embeddinggemma") {
+        "task: search result | query: "
+    } else {
+        ""
+    }
 }
 
 impl Config {
@@ -82,7 +94,10 @@ impl Config {
         );
 
         let embedding_model = env::var("EMBEDDING_MODEL")
-            .unwrap_or_else(|_| "Qwen3-Embedding-0.6B-bf16".into());
+            .unwrap_or_else(|_| "embeddinggemma-300m-bf16".into());
+
+        let embedding_query_prefix = env::var("OPENKB_EMBEDDING_QUERY_PREFIX")
+            .unwrap_or_else(|_| default_query_prefix(&embedding_model).to_string());
 
         let embedding_base_url = env::var("OPENKB_EMBEDDING_BASE_URL")
             .or_else(|_| env::var("OPENAI_BASE_URL"))
@@ -145,6 +160,7 @@ impl Config {
             memory_max_bytes,
             memory_purge_grace_days,
             maintenance_interval_minutes,
+            embedding_query_prefix,
         }
     }
 }
@@ -255,7 +271,8 @@ mod tests {
         }
 
         let cfg = Config::from_env();
-        assert_eq!(cfg.embedding_model, "Qwen3-Embedding-0.6B-bf16");
+        assert_eq!(cfg.embedding_model, "embeddinggemma-300m-bf16");
+        assert_eq!(cfg.embedding_query_prefix, "task: search result | query: ");
         assert_eq!(cfg.embedding_base_url, "http://127.0.0.1:8001/v1");
         assert_eq!(cfg.rerank_base_url, "http://127.0.0.1:8001/v1");
         assert_eq!(cfg.rerank_model, "Qwen3-Reranker-0.6B-4bit");

@@ -231,6 +231,7 @@ mod tests {
             memory_max_bytes: 10_485_760,
             memory_purge_grace_days: 30,
             maintenance_interval_minutes: 30,
+            embedding_query_prefix: String::new(),
         }
     }
 

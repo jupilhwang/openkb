@@ -310,7 +310,7 @@ mod tests {
             db_path: dir.join("index.sqlite"),
             cache_dir: dir.to_path_buf(),
             vfs_root: dir.join("vfs"),
-            embedding_model: "Qwen3-Embedding-0.6B-bf16".to_string(),
+            embedding_model: "embeddinggemma-300m-bf16".to_string(),
             embedding_base_url: "http://127.0.0.1:1/v1".to_string(),
             rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
             rerank_model: "Qwen3-Reranker-0.6B-4bit".to_string(),
@@ -322,6 +322,7 @@ mod tests {
             memory_max_bytes: 10_485_760,
             memory_purge_grace_days: 30,
             maintenance_interval_minutes: 30,
+            embedding_query_prefix: String::new(),
         }
     }
 

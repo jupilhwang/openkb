@@ -104,6 +104,7 @@ pub struct SemanticSearch<C: EmbeddingClient> {
     client: C,
     store: VectorStore,
     indexed: bool,
+    query_prefix: String,
 }
 
 impl<C: EmbeddingClient> SemanticSearch<C> {
@@ -113,7 +114,14 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
             client,
             store,
             indexed: false,
+            query_prefix: String::new(),
         }
+    }
+
+    /// Prepend `prefix` to every query before embedding (documents are unchanged).
+    pub fn with_query_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.query_prefix = prefix.into();
+        self
     }
 
     /// Documents whose cached embedding is missing or stale.
@@ -176,7 +184,7 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
 
     /// Embed a single query string; returns None on failure.
     pub async fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
-        match self.client.embed(vec![query.to_string()]).await {
+        match self.client.embed(vec![format!("{}{query}", self.query_prefix)]).await {
             Ok(embs) if !embs.is_empty() && !embs[0].is_empty() => Some(embs[0].clone()),
             Ok(_) => None,
             Err(e) => {
@@ -286,6 +294,28 @@ mod tests {
             }
             Ok(result)
         }
+    }
+
+    struct RecordingClient(std::sync::Mutex<Vec<String>>);
+
+    impl EmbeddingClient for RecordingClient {
+        async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+            self.0.lock().unwrap().extend(texts.clone());
+            Ok(texts.iter().map(|_| vec![1.0]).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_query_prepends_prefix_but_embed_batch_does_not() {
+        let search = SemanticSearch::new(
+            RecordingClient(Default::default()),
+            VectorStore::new("m"),
+        )
+        .with_query_prefix("task: search result | query: ");
+        search.embed_query("삼성증권").await.unwrap();
+        search.embed_batch(vec!["문서".to_string()]).await.unwrap();
+        let seen = search.client.0.lock().unwrap().clone();
+        assert_eq!(seen, vec!["task: search result | query: 삼성증권", "문서"]);
     }
 
     fn setup_db() -> Connection {
