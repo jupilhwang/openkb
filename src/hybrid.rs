@@ -185,6 +185,7 @@ impl HybridSearch {
         expansion: &crate::query_expansion::QueryExpansion,
         limit: usize,
         documents: &HashMap<String, Document>,
+        original_weight: f64,
     ) -> Result<Vec<HybridResult>> {
         let n = (limit * 10).clamp(50, 200);
         let lex_variants: Vec<String> = if expansion.lex.is_empty() {
@@ -198,43 +199,52 @@ impl HybridSearch {
             expansion.vec.clone()
         };
 
-        let mut bm25_lists: Vec<Vec<SearchResult>> = Vec::new();
+        let mut bm25_lists: Vec<(String, Vec<SearchResult>, f64)> = Vec::new();
         if let Some(bm25) = &self.bm25 {
             let tokens: Vec<String> = query.split_whitespace().map(String::from).collect();
-            bm25_lists.push(bm25.search(&tokens, n));
+            bm25_lists.push(("original".to_string(), bm25.search(&tokens, n), original_weight));
             for variant in &lex_variants {
                 let tokens: Vec<String> = variant.split_whitespace().map(String::from).collect();
-                bm25_lists.push(bm25.search(&tokens, n));
+                bm25_lists.push((format!("lex: {variant}"), bm25.search(&tokens, n), 1.0));
             }
         }
 
-        let mut semantic_lists: Vec<Vec<SearchResult>> = Vec::new();
+        let mut semantic_lists: Vec<(String, Vec<SearchResult>, f64)> = Vec::new();
         if let Some(semantic) = &self.semantic {
-            let queries = std::iter::once(query.to_string())
-                .chain(vec_variants.iter().cloned())
-                .chain(expansion.hyde.iter().cloned());
-            for q in queries {
-                if let Some(emb) = semantic.embed_query(&q).await {
+            if let Some(emb) = semantic.embed_query(query).await {
+                let db = conn.lock().await;
+                if let Ok(r) = semantic.search_with_embedding(&db, &emb, n) {
+                    semantic_lists.push(("original".to_string(), r, original_weight));
+                }
+            }
+            for variant in &vec_variants {
+                if let Some(emb) = semantic.embed_query(variant).await {
                     let db = conn.lock().await;
                     if let Ok(r) = semantic.search_with_embedding(&db, &emb, n) {
-                        semantic_lists.push(r);
+                        semantic_lists.push((format!("vec: {variant}"), r, 1.0));
+                    }
+                }
+            }
+            for h in &expansion.hyde {
+                if let Some(emb) = semantic.embed_query(h).await {
+                    let db = conn.lock().await;
+                    if let Ok(r) = semantic.search_with_embedding(&db, &emb, n) {
+                        semantic_lists.push((format!("hyde: {}", truncate_label(h)), r, 1.0));
                     }
                 }
             }
         }
 
-        let bm25_weighted: Vec<(&[SearchResult], f64)> = bm25_lists
+        let bm25_weighted: Vec<(&str, &[SearchResult], f64)> = bm25_lists
             .iter()
-            .enumerate()
-            .map(|(i, list)| (list.as_slice(), if i == 0 { 2.0 } else { 1.0 }))
+            .map(|(l, r, w)| (l.as_str(), r.as_slice(), *w))
             .collect();
-        let semantic_weighted: Vec<(&[SearchResult], f64)> = semantic_lists
+        let semantic_weighted: Vec<(&str, &[SearchResult], f64)> = semantic_lists
             .iter()
-            .enumerate()
-            .map(|(i, list)| (list.as_slice(), if i == 0 { 2.0 } else { 1.0 }))
+            .map(|(l, r, w)| (l.as_str(), r.as_slice(), *w))
             .collect();
 
-        let mut fused = rrf_fusion_expanded(&bm25_weighted, &semantic_weighted);
+        let mut fused = rrf_fusion_expanded_labeled(&bm25_weighted, &semantic_weighted);
 
         let query_terms: Vec<&str> = query.split_whitespace().collect();
         if query_terms.len() >= 2 && !fused.is_empty() {
@@ -253,58 +263,7 @@ impl HybridSearch {
     }
 }
 
-/// Weighted RRF fusion across lexical (BM25) and semantic result lists.
-pub fn rrf_fusion_expanded(
-    bm25_lists: &[(&[SearchResult], f64)],
-    semantic_lists: &[(&[SearchResult], f64)],
-) -> Vec<HybridResult> {
-    let mut rrf_scores: HashMap<String, f64> = HashMap::new();
-    let mut bm25_scores: HashMap<String, f64> = HashMap::new();
-    let mut semantic_scores: HashMap<String, f64> = HashMap::new();
-
-    for (list, weight) in bm25_lists {
-        for (rank, r) in list.iter().enumerate() {
-            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
-                weight / (RRF_K + rank as f64 + 1.0);
-            let entry = bm25_scores.entry(r.id.clone()).or_insert(r.score);
-            if r.score > *entry {
-                *entry = r.score;
-            }
-        }
-    }
-    for (list, weight) in semantic_lists {
-        for (rank, r) in list.iter().enumerate() {
-            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
-                weight / (RRF_K + rank as f64 + 1.0);
-            let entry = semantic_scores.entry(r.id.clone()).or_insert(r.score);
-            if r.score > *entry {
-                *entry = r.score;
-            }
-        }
-    }
-
-    let mut ranked: Vec<(String, f64)> = rrf_scores.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    ranked
-        .into_iter()
-        .map(|(id, score)| HybridResult {
-            bm25_score: *bm25_scores.get(&id).unwrap_or(&0.0),
-            fts5_score: 0.0,
-            semantic_score: *semantic_scores.get(&id).unwrap_or(&0.0),
-            rerank_score: 0.0,
-            snippet: None,
-            id,
-            score,
-            content: String::new(),
-            path: String::new(),
-        })
-        .collect()
-}
-
 /// Apply Reciprocal Rank Fusion across multiple result lists.
-///
-/// RRF formula: `rrf[id] += 1.0 / (RRF_K + rank + 1)` for each list.
 pub fn rrf_fusion(
     bm25: &[SearchResult],
     fts5: &[SearchResult],
@@ -339,12 +298,96 @@ pub fn rrf_fusion(
             semantic_score: *semantic_scores.get(&id).unwrap_or(&0.0),
             rerank_score: 0.0,
             snippet: None,
+            matched_queries: Vec::new(),
             id,
             score,
             content: String::new(),
             path: String::new(),
         })
         .collect()
+}
+
+/// Weighted RRF fusion across lexical (BM25) and semantic result lists.
+pub fn rrf_fusion_expanded(
+    bm25_lists: &[(&[SearchResult], f64)],
+    semantic_lists: &[(&[SearchResult], f64)],
+) -> Vec<HybridResult> {
+    let bm25_labeled: Vec<(&str, &[SearchResult], f64)> =
+        bm25_lists.iter().map(|(r, w)| ("", *r, *w)).collect();
+    let semantic_labeled: Vec<(&str, &[SearchResult], f64)> =
+        semantic_lists.iter().map(|(r, w)| ("", *r, *w)).collect();
+    rrf_fusion_expanded_labeled(&bm25_labeled, &semantic_labeled)
+}
+
+/// Weighted RRF fusion that records which query variants contributed to each hit.
+pub fn rrf_fusion_expanded_labeled(
+    bm25_lists: &[(&str, &[SearchResult], f64)],
+    semantic_lists: &[(&str, &[SearchResult], f64)],
+) -> Vec<HybridResult> {
+    let mut rrf_scores: HashMap<String, f64> = HashMap::new();
+    let mut bm25_scores: HashMap<String, f64> = HashMap::new();
+    let mut semantic_scores: HashMap<String, f64> = HashMap::new();
+    let mut matched: HashMap<String, Vec<String>> = HashMap::new();
+
+    for (label, list, weight) in bm25_lists {
+        for (rank, r) in list.iter().enumerate() {
+            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
+                weight / (RRF_K + rank as f64 + 1.0);
+            let entry = bm25_scores.entry(r.id.clone()).or_insert(r.score);
+            if r.score > *entry {
+                *entry = r.score;
+            }
+            if !label.is_empty() {
+                let list_labels = matched.entry(r.id.clone()).or_default();
+                if !list_labels.iter().any(|l| l == label) {
+                    list_labels.push((*label).to_string());
+                }
+            }
+        }
+    }
+    for (label, list, weight) in semantic_lists {
+        for (rank, r) in list.iter().enumerate() {
+            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
+                weight / (RRF_K + rank as f64 + 1.0);
+            let entry = semantic_scores.entry(r.id.clone()).or_insert(r.score);
+            if r.score > *entry {
+                *entry = r.score;
+            }
+            if !label.is_empty() {
+                let list_labels = matched.entry(r.id.clone()).or_default();
+                if !list_labels.iter().any(|l| l == label) {
+                    list_labels.push((*label).to_string());
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<(String, f64)> = rrf_scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    ranked
+        .into_iter()
+        .map(|(id, score)| HybridResult {
+            bm25_score: *bm25_scores.get(&id).unwrap_or(&0.0),
+            fts5_score: 0.0,
+            semantic_score: *semantic_scores.get(&id).unwrap_or(&0.0),
+            rerank_score: 0.0,
+            snippet: None,
+            matched_queries: matched.remove(&id).unwrap_or_default(),
+            id,
+            score,
+            content: String::new(),
+            path: String::new(),
+        })
+        .collect()
+}
+
+fn truncate_label(text: &str) -> String {
+    let mut out: String = text.chars().take(60).collect();
+    if text.chars().count() > 60 {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Calculate proximity-boosted score: `score * (1 + 1/(1+min_span))`.

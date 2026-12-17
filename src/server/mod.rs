@@ -35,8 +35,8 @@ pub use init::{
     seed_default_blocks, sync_vfs_index,
 };
 pub use params::{
-    CtxExecuteParams, CtxFetchParams, MemoryParams, SearchParams,
-    SystemParams, WorkspaceParams,
+    AgentAddParams, AgentGetParams, AgentListParams, AgentQueryParams, AgentSearchParams,
+    CtxExecuteParams, CtxFetchParams, MemoryParams, SearchParams, SystemParams, WorkspaceParams,
 };
 pub use state::AppState;
 pub use handlers::workspace::run_workspace as execute_workspace;
@@ -128,6 +128,54 @@ impl McpServer {
     async fn workspace(&self, #[tool(aggr)] params: WorkspaceParams) -> String {
         self.handle_workspace(params).await
     }
+
+    #[tool(
+        name = "openkb_search",
+        description = "Search documents and memory blocks and return structured JSON results[] with id/uri/path/title/snippet/score/metadata. Use when answering questions about past decisions, docs, code, or stored memory. Do not use for fetching full content of a known URI/label (use openkb_get). Example: {\"query\":\"error handling pattern\",\"collection\":\"all\",\"top_k\":5,\"mode\":\"hybrid\"}."
+    )]
+    async fn openkb_search(&self, #[tool(aggr)] params: AgentSearchParams) -> String {
+        self.handle_agent_search(params).await
+    }
+
+    #[tool(
+        name = "openkb_query",
+        description = "High-quality one-shot search: lex/vec/hyde query expansion + RRF + reranker (graceful fallback). Use when precision matters and latency is acceptable; do not use for simple exact keyword lookups (use openkb_search with mode bm25) or when expansion endpoints are unavailable. Example: {\"query\":\"how to deploy the service\",\"expand\":true,\"query_weight\":2.0,\"top_k\":5}."
+    )]
+    async fn openkb_query(&self, #[tool(aggr)] params: AgentQueryParams) -> String {
+        self.handle_agent_query(params).await
+    }
+
+    #[tool(
+        name = "openkb_get",
+        description = "Fetch full content by document id, path, viking:// URI, or memory label; supports --lines A:B and chunk N with neighboring chunk context and resource metadata. Use after search/openkb_query narrowed down candidates. Do not use to discover unknown items (use openkb_search or openkb_list). Example: {\"target\":\"viking://resources/docs/a.md\",\"lines\":\"10:40\"}."
+    )]
+    async fn openkb_get(&self, #[tool(aggr)] params: AgentGetParams) -> String {
+        self.handle_agent_get(params).await
+    }
+
+    #[tool(
+        name = "openkb_add",
+        description = "Ingest a local file/directory, URL, crawled site (robots/sitemap/conditional fetch), feed/sitemap, or read-only sqlite:///postgres:// database into VFS and search index. Use when adding new knowledge sources. Do not use for reading existing content (use openkb_get) or deleting data. Example: {\"source\":\"https://example.com\",\"site\":true,\"depth\":2,\"max_pages\":20}."
+    )]
+    async fn openkb_add(&self, #[tool(aggr)] params: AgentAddParams) -> String {
+        self.handle_agent_add(params).await
+    }
+
+    #[tool(
+        name = "openkb_list",
+        description = "List resources, indexed documents, or memory blocks as structured JSON. Use to discover what is available before searching/getting. Do not use when you already have a query (use openkb_search). Example: {\"kind\":\"resources\",\"limit\":20}."
+    )]
+    async fn openkb_list(&self, #[tool(aggr)] params: AgentListParams) -> String {
+        self.handle_agent_list(params).await
+    }
+
+    #[tool(
+        name = "openkb_memory",
+        description = "Single entrypoint for memory actions: remember/set, get, list, search, recall, distill, handoff, update, replace, delete, consolidate, stats, promote. Use at session start (recall), when a durable decision/error pattern/preference is learned (remember/distill with tags), or at session end (handoff). Do not use for document search (use openkb_search). Example: {\"action\":\"remember\",\"label\":\"ErrorPattern_x\",\"content\":\"...\",\"tags\":[\"error-pattern\"]}."
+    )]
+    async fn openkb_memory(&self, #[tool(aggr)] params: MemoryParams) -> String {
+        self.handle_agent_memory(params).await
+    }
 }
 
 #[tool(tool_box)]
@@ -135,8 +183,7 @@ impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
             instructions: Some(
-                "Memory and knowledge engine for AI coding assistants. \
-                 Provides document search, memory block management, and system operations."
+                "Local knowledge and memory engine. For questions about documents, past decisions, preferences, or error patterns: call openkb_search or openkb_query first, then openkb_get to read full context before answering and cite sources. At session start call openkb_memory action=recall; when learning durable facts call openkb_memory action=remember/distill/handoff. Legacy tools search/memory/system/workspace remain compatible."
                     .into(),
             ),
             capabilities: ServerCapabilities::builder().enable_tools().build(),

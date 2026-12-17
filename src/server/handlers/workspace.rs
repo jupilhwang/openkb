@@ -21,7 +21,7 @@ impl McpServer {
         result
     }
 
-    async fn reload_vfs_docs(&self) {
+    pub(crate) async fn reload_vfs_docs(&self) {
         let docs = crate::indexer::index_vfs_resources(&self.state.config.vfs_root);
         let mut doc_map = self.state.documents.lock().await;
         let mut bm25 = self.state.bm25_index.lock().await;
@@ -196,19 +196,19 @@ fn vfs_find(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
     }
 }
 
-async fn workspace_ingest(
-    vfs: &VirtualFs,
-    store: &ResourceStore,
+pub(crate) async fn ingest_from_params(
     config: &Config,
     params: &WorkspaceParams,
-) -> String {
+) -> Result<crate::resources::ResourceRecord, String> {
+    let vfs = VirtualFs::new(config.vfs_root.clone());
+    let store = ResourceStore::new(vfs.root());
     let source = params
         .source
         .as_deref()
         .or(params.path.as_deref())
         .unwrap_or("");
     if source.is_empty() && params.db_url.is_none() && params.url_env.is_none() {
-        return status("❌", "Error", "'source' is required");
+        return Err("'source' is required".to_string());
     }
     let opts = IngestOptions {
         to: params.to.clone(),
@@ -226,19 +226,27 @@ async fn workspace_ingest(
         url_env: params.url_env.clone(),
         db_url: params.db_url.clone(),
     };
-    let record = match resources::ingest(vfs, source, &opts).await {
-        Ok(r) => r,
-        Err(e) => return status("❌", "Error", &e.to_string()),
-    };
-    if let Err(e) = store.upsert(record.clone()) {
-        return status("❌", "Error", &e.to_string());
+    let record = resources::ingest(&vfs, source, &opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    store.upsert(record.clone()).map_err(|e| e.to_string())?;
+    Ok(record)
+}
+
+async fn workspace_ingest(
+    vfs: &VirtualFs,
+    store: &ResourceStore,
+    config: &Config,
+    params: &WorkspaceParams,
+) -> String {
+    let _ = (vfs, store);
+    match ingest_from_params(config, params).await {
+        Ok(record) => {
+            let _ = crate::server::sync_vfs_index(config).await;
+            status("✅", "Ingested", &format!("{} ({})", record.uri, record.kind))
+        }
+        Err(e) => status("❌", "Error", &e),
     }
-    let _ = crate::server::sync_vfs_index(config).await;
-    status(
-        "✅",
-        "Ingested",
-        &format!("{} ({})", record.uri, record.kind),
-    )
 }
 
 fn resources_list(store: &ResourceStore) -> String {

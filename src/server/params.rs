@@ -200,6 +200,179 @@ pub struct SystemParams {
     pub max_chars: Option<u32>,
 }
 
+
+/// Parameters for the `openkb_search` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AgentSearchParams {
+    /// Natural-language or keyword query.
+    #[schemars(description = "Search query text")]
+    pub query: Option<String>,
+    /// Collection: documents, memory, or all (default all).
+    #[schemars(description = "Collection: documents, memory, or all (default all)")]
+    pub collection: Option<String>,
+    /// Filter by kind/source/content type (e.g. document, memory, md, db).
+    #[schemars(description = "Filter by kind/source/content type")]
+    pub kind: Option<String>,
+    /// Filter by tags (ALL must match).
+    #[schemars(description = "Filter by tags")]
+    pub tags: Option<Vec<String>>,
+    /// Filter memory blocks by project.
+    #[schemars(description = "Project filter for memory")]
+    pub project: Option<String>,
+    /// Mode: bm25, relevance, fts, semantic, hybrid (default), expanded.
+    #[schemars(description = "Search mode: bm25, relevance, fts, semantic, hybrid (default), expanded")]
+    pub mode: Option<String>,
+    /// Maximum results to return.
+    #[schemars(description = "Top K results (default 5)")]
+    pub top_k: Option<i64>,
+    /// Alias for top_k.
+    #[schemars(description = "Alias for top_k")]
+    pub limit: Option<i64>,
+    /// Enable query expansion (default true for hybrid when services available).
+    #[schemars(description = "Enable query expansion (auto with graceful fallback)")]
+    pub expand: Option<bool>,
+    /// Minimum memory importance threshold.
+    #[schemars(description = "Minimum memory importance")]
+    pub min_importance: Option<f64>,
+    /// Maximum memory age in days.
+    #[schemars(description = "Maximum memory age in days")]
+    pub max_age_days: Option<i64>,
+    /// Enable decay-aware memory scoring.
+    #[schemars(description = "Decay-aware memory scoring")]
+    pub decay_aware: Option<bool>,
+    /// Path patterns to exclude from document results.
+    #[schemars(description = "Path patterns to exclude")]
+    pub path_excludes: Option<Vec<String>>,
+}
+
+/// Parameters for the `openkb_query` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AgentQueryParams {
+    /// Original query text.
+    #[schemars(description = "Original query text")]
+    pub query: String,
+    /// Collection: documents, memory, or all (default all).
+    #[schemars(description = "Collection: documents, memory, or all (default all)")]
+    pub collection: Option<String>,
+    /// Maximum results.
+    #[schemars(description = "Top K results (default 5)")]
+    pub top_k: Option<i64>,
+    /// Enable lex/vec/hyde query expansion (default true).
+    #[schemars(description = "Enable query expansion (default true)")]
+    pub expand: Option<bool>,
+    /// Weight applied to the original query lists (default 2.0).
+    #[schemars(description = "Weight for original query (default 2.0)")]
+    pub query_weight: Option<f64>,
+    /// Minimum memory importance.
+    #[schemars(description = "Minimum memory importance")]
+    pub min_importance: Option<f64>,
+    /// Maximum memory age in days.
+    #[schemars(description = "Maximum memory age in days")]
+    pub max_age_days: Option<i64>,
+    /// Filter by tags.
+    #[schemars(description = "Filter by tags")]
+    pub tags: Option<Vec<String>>,
+    /// Filter memory by project.
+    #[schemars(description = "Project filter for memory")]
+    pub project: Option<String>,
+}
+
+/// Parameters for the `openkb_get` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AgentGetParams {
+    /// Document id, path, viking:// URI, memory://label, or memory label.
+    #[schemars(description = "Document id, path, viking:// URI, or memory label")]
+    pub target: Option<String>,
+    /// Explicit URI (alias for target).
+    #[schemars(description = "URI to fetch")]
+    pub uri: Option<String>,
+    /// Explicit document id (alias for target).
+    #[schemars(description = "Document id to fetch")]
+    pub id: Option<String>,
+    /// Memory block label.
+    #[schemars(description = "Memory block label")]
+    pub label: Option<String>,
+    /// Line range A:B (1-based inclusive).
+    #[schemars(description = "Line range A:B (1-based inclusive)")]
+    pub lines: Option<String>,
+    /// Chunk index (0-based) using ~900-token structured chunking.
+    #[schemars(description = "Chunk index (0-based)")]
+    pub chunk: Option<usize>,
+}
+
+/// Parameters for the `openkb_add` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AgentAddParams {
+    /// Source path, URL, sqlite://, or postgres:// URL.
+    #[schemars(description = "Source path, URL, sqlite:// or postgres:// URL")]
+    pub source: Option<String>,
+    /// Local path alias.
+    #[schemars(description = "Local path alias for source")]
+    pub path: Option<String>,
+    /// Target URI under viking://resources.
+    #[schemars(description = "Target URI")]
+    pub to: Option<String>,
+    /// Description metadata.
+    #[schemars(description = "Description metadata")]
+    pub description: Option<String>,
+    /// Tags metadata.
+    #[schemars(description = "Tags metadata")]
+    pub tags: Option<Vec<String>>,
+    /// Watch interval in minutes.
+    #[schemars(description = "Watch interval in minutes")]
+    pub watch_interval: Option<f64>,
+    /// Crawl a website starting from source URL.
+    #[schemars(description = "Crawl a website")]
+    pub site: Option<bool>,
+    /// Crawl depth.
+    #[schemars(description = "Crawl depth")]
+    pub depth: Option<u32>,
+    /// Maximum pages.
+    #[schemars(description = "Maximum pages")]
+    pub max_pages: Option<usize>,
+    /// Delay between crawl requests in ms.
+    #[schemars(description = "Crawl delay in ms")]
+    pub delay_ms: Option<u64>,
+    /// Path prefix restriction for crawling.
+    #[schemars(description = "Crawl path prefix restriction")]
+    pub same_prefix: Option<String>,
+    /// Use sitemap.xml when crawling.
+    #[schemars(description = "Use sitemap.xml when crawling")]
+    pub sitemap: Option<bool>,
+    /// Read-only SQL SELECT query for db sources.
+    #[schemars(description = "Read-only SQL SELECT query")]
+    pub query: Option<String>,
+    /// Table name for db sources.
+    #[schemars(description = "Table name for db sources")]
+    pub table: Option<String>,
+    /// Env var name containing a database URL.
+    #[schemars(description = "Env var holding database URL")]
+    pub url_env: Option<String>,
+    /// Database URL (sqlite:// or postgres://).
+    #[schemars(description = "Database URL")]
+    pub db_url: Option<String>,
+}
+
+/// Parameters for the `openkb_list` tool.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AgentListParams {
+    /// Kind: resources (default), docs, memory, or all.
+    #[schemars(description = "Kind: resources (default), docs, memory, or all")]
+    pub kind: Option<String>,
+    /// Alias for kind.
+    #[schemars(description = "Alias for kind")]
+    pub collection: Option<String>,
+    /// Maximum entries.
+    #[schemars(description = "Maximum entries (default 20)")]
+    pub limit: Option<i64>,
+    /// Filter memory by project.
+    #[schemars(description = "Project filter")]
+    pub project: Option<String>,
+    /// Filter by tags.
+    #[schemars(description = "Tag filter")]
+    pub tags: Option<Vec<String>>,
+}
+
 /// Parameters for the `workspace` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WorkspaceParams {

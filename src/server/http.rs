@@ -13,6 +13,7 @@ use crate::config::Config;
 
 use super::state::AppState;
 use super::{
+    AgentAddParams, AgentGetParams, AgentListParams, AgentQueryParams, AgentSearchParams,
     CtxExecuteParams, CtxFetchParams, McpServer, MemoryParams, SearchParams, SystemParams,
     WorkspaceParams,
 };
@@ -176,6 +177,14 @@ fn no_content() -> String {
     "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
 }
 
+fn bad_request(e: impl std::fmt::Display) -> String {
+    json_response(
+        400,
+        "Bad Request",
+        &json!({"status": "error", "error": format!("invalid request: {e}")}).to_string(),
+    )
+}
+
 async fn route(server: &McpServer, method: &str, path: &str, body: &[u8]) -> String {
     if method == "OPTIONS" {
         return no_content();
@@ -271,6 +280,36 @@ async fn route(server: &McpServer, method: &str, path: &str, body: &[u8]) -> Str
                 &json!({"status": "error", "error": format!("invalid request: {e}")}).to_string(),
             ),
         },
+        ("POST", "/openkb/search") => match serde_json::from_slice::<AgentSearchParams>(body) {
+            Ok(p) => json_response(200, "OK", &server.handle_agent_search(p).await),
+            Err(e) => bad_request(e),
+        },
+        ("POST", "/openkb/query") | ("POST", "/query") => {
+            match serde_json::from_slice::<AgentQueryParams>(body) {
+                Ok(p) => json_response(200, "OK", &server.handle_agent_query(p).await),
+                Err(e) => bad_request(e),
+            }
+        }
+        ("POST", "/openkb/get") | ("POST", "/get") => {
+            match serde_json::from_slice::<AgentGetParams>(body) {
+                Ok(p) => json_response(200, "OK", &server.handle_agent_get(p).await),
+                Err(e) => bad_request(e),
+            }
+        }
+        ("POST", "/openkb/add") | ("POST", "/openkb/resources/add") => {
+            match serde_json::from_slice::<AgentAddParams>(body) {
+                Ok(p) => json_response(200, "OK", &server.handle_agent_add(p).await),
+                Err(e) => bad_request(e),
+            }
+        }
+        ("POST", "/openkb/list") => match serde_json::from_slice::<AgentListParams>(body) {
+            Ok(p) => json_response(200, "OK", &server.handle_agent_list(p).await),
+            Err(e) => bad_request(e),
+        },
+        ("POST", "/openkb/memory") => match serde_json::from_slice::<MemoryParams>(body) {
+            Ok(p) => json_response(200, "OK", &server.handle_agent_memory(p).await),
+            Err(e) => bad_request(e),
+        },
         ("POST", "/mcp") => match serde_json::from_slice::<Value>(body) {
             Ok(req) => match handle_mcp_jsonrpc(server, &req).await {
                 Some(resp) => json_response(200, "OK", &resp.to_string()),
@@ -322,6 +361,36 @@ fn tool_descriptors() -> Vec<Value> {
             "description": "Virtual workspace operations: VFS (list, tree, read, write, glob, grep, find), resources (ingest, resources, watches, cancel_watch, refresh), skills (skills, skill, skill_search), peers (peers, peer_get, peer_set, peer_delete, peer_classify), context metadata (context_add, context_list, context_remove).",
             "inputSchema": serde_json::to_value(schema_for!(WorkspaceParams)).unwrap_or(json!({"type":"object"}))
         }),
+        json!({
+            "name": "openkb_search",
+            "description": "Search documents and memory blocks (structured JSON results[]). Use for questions about docs, past decisions, preferences, error patterns. Do not use to fetch full known content (use openkb_get). Example: {\"query\":\"error pattern\",\"collection\":\"all\",\"top_k\":5}.",
+            "inputSchema": serde_json::to_value(schema_for!(AgentSearchParams)).unwrap_or(json!({"type":"object"}))
+        }),
+        json!({
+            "name": "openkb_query",
+            "description": "High-quality one-shot search with lex/vec/hyde query expansion + RRF + reranker (graceful fallback). Use when precision matters; do not use for exact keyword lookups. Example: {\"query\":\"how to deploy\",\"top_k\":5}.",
+            "inputSchema": serde_json::to_value(schema_for!(AgentQueryParams)).unwrap_or(json!({"type":"object"}))
+        }),
+        json!({
+            "name": "openkb_get",
+            "description": "Fetch full content by document id, path, viking:// URI, or memory label, optionally lines A:B or chunk N with neighbor context and metadata. Use after search. Example: {\"target\":\"viking://resources/docs/a.md\",\"lines\":\"1:40\"}.",
+            "inputSchema": serde_json::to_value(schema_for!(AgentGetParams)).unwrap_or(json!({"type":"object"}))
+        }),
+        json!({
+            "name": "openkb_add",
+            "description": "Ingest file/dir/URL/site/feed/sqlite:///postgres:// source. Use to add knowledge; do not use to read or delete. Example: {\"source\":\"https://example.com\",\"site\":true,\"depth\":2}.",
+            "inputSchema": serde_json::to_value(schema_for!(AgentAddParams)).unwrap_or(json!({"type":"object"}))
+        }),
+        json!({
+            "name": "openkb_list",
+            "description": "List resources, documents, or memory blocks. Use to discover available content. Example: {\"kind\":\"resources\"}.",
+            "inputSchema": serde_json::to_value(schema_for!(AgentListParams)).unwrap_or(json!({"type":"object"}))
+        }),
+        json!({
+            "name": "openkb_memory",
+            "description": "Memory actions entrypoint: remember/set, get, list, search, recall, distill, handoff, update, replace, delete, consolidate, stats, promote. Example: {\"action\":\"recall\",\"trigger\":\"session_start\"}.",
+            "inputSchema": serde_json::to_value(schema_for!(MemoryParams)).unwrap_or(json!({"type":"object"}))
+        }),
     ]
 }
 
@@ -338,7 +407,8 @@ pub async fn handle_mcp_jsonrpc(server: &McpServer, req: &Value) -> Option<Value
                 .and_then(|v| v.as_str())
                 .unwrap_or(PROTOCOL_VERSION),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "openkb", "version": env!("CARGO_PKG_VERSION")}
+            "serverInfo": {"name": "openkb", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Local knowledge and memory engine. For questions about documents, past decisions, preferences, or error patterns: call openkb_search or openkb_query first, then openkb_get to read full context before answering and cite sources. At session start call openkb_memory action=recall; when learning durable facts call openkb_memory action=remember/distill/handoff."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tool_descriptors()})),
@@ -389,6 +459,30 @@ async fn call_tool(server: &McpServer, req: &Value) -> Result<Value, (i32, Strin
         "workspace" => {
             let p: WorkspaceParams = serde_json::from_value(args).map_err(parse_err)?;
             server.handle_workspace(p).await
+        }
+        "openkb_search" => {
+            let p: AgentSearchParams = serde_json::from_value(args).map_err(parse_err)?;
+            server.handle_agent_search(p).await
+        }
+        "openkb_query" => {
+            let p: AgentQueryParams = serde_json::from_value(args).map_err(parse_err)?;
+            server.handle_agent_query(p).await
+        }
+        "openkb_get" => {
+            let p: AgentGetParams = serde_json::from_value(args).map_err(parse_err)?;
+            server.handle_agent_get(p).await
+        }
+        "openkb_add" => {
+            let p: AgentAddParams = serde_json::from_value(args).map_err(parse_err)?;
+            server.handle_agent_add(p).await
+        }
+        "openkb_list" => {
+            let p: AgentListParams = serde_json::from_value(args).map_err(parse_err)?;
+            server.handle_agent_list(p).await
+        }
+        "openkb_memory" => {
+            let p: MemoryParams = serde_json::from_value(args).map_err(parse_err)?;
+            server.handle_agent_memory(p).await
         }
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
@@ -524,4 +618,48 @@ mod tests {
         let _ = child.wait();
         assert!(!path.exists());
     }
+
+    #[tokio::test]
+    async fn openkb_rest_and_new_mcp_tools() {
+        let (dir, server) = test_server();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = server.state.clone();
+        tokio::spawn(async move {
+            let _ = serve_http_listener(state, listener, addr.port(), None).await;
+        });
+
+        let (status, body) =
+            http_call(addr, "POST", "/openkb/search", r#"{"query":"hello","mode":"bm25"}"#).await;
+        assert_eq!(status, 200, "body: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert!(v["results"].is_array());
+
+        let src = dir.path().join("rest.md");
+        std::fs::write(&src, "rest added content").unwrap();
+        let add = json!({"source": src.to_string_lossy(), "description": "rest doc"}).to_string();
+        let (status, body) = http_call(addr, "POST", "/openkb/add", &add).await;
+        assert_eq!(status, 200, "body: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let uri = v["results"][0]["uri"].as_str().unwrap().to_string();
+        assert!(uri.contains("rest.md"), "uri: {uri}");
+
+        let get = json!({"target": uri, "lines": "1:1"}).to_string();
+        let (status, body) = http_call(addr, "POST", "/get", &get).await;
+        assert_eq!(status, 200, "body: {body}");
+        assert!(body.contains("rest added content"), "body: {body}");
+
+        let (status, body) =
+            http_call(addr, "POST", "/openkb/list", r#"{"kind":"resources"}"#).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("rest.md"), "body: {body}");
+
+        let list = r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#;
+        let (_, body) = http_call(addr, "POST", "/mcp", list).await;
+        assert!(body.contains("\"openkb_search\""), "body: {body}");
+        assert!(body.contains("\"openkb_get\""), "body: {body}");
+        assert!(body.contains("\"openkb_memory\""), "body: {body}");
+    }
+
 }

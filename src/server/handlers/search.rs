@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
+use serde::Serialize;
+
 use crate::bm25::BM25Search;
 use crate::config::resolve_api_key;
 use crate::fts5::FTS5Search;
@@ -15,11 +17,24 @@ use crate::tokenizer::tokenize;
 use crate::types::{Document, HybridResult, SEARCH_EXCLUDED_PATH_PATTERNS, SNIPPET_MAX_LEN};
 use crate::vector_store::VectorStore;
 
-use super::super::format::{format_matched_blocks, status};
+use super::super::format::{format_matched_blocks, preview, status};
 use super::super::params::SearchParams;
 use super::super::McpServer;
 
+/// Structured search hit shared by MCP tools, REST endpoints, and CLI.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub uri: Option<String>,
+    pub path: Option<String>,
+    pub title: Option<String>,
+    pub snippet: String,
+    pub score: f64,
+    pub metadata: serde_json::Value,
+}
+
 /// Bundled filter parameters for memory search.
+#[derive(Clone)]
 pub(crate) struct MemorySearchParams<'a> {
     pub tags: Option<&'a [String]>,
     pub min_importance: Option<f64>,
@@ -56,54 +71,36 @@ impl McpServer {
         let limit = params.limit.unwrap_or(5).clamp(1, 100) as usize;
         let path_excludes = params.path_excludes.as_deref();
         let expand = params.expand.unwrap_or(false)
-            || params.mode.as_deref().map(|m| m.eq_ignore_ascii_case("expanded")).unwrap_or(false);
+            || params
+                .mode
+                .as_deref()
+                .map(|m| m.eq_ignore_ascii_case("expanded"))
+                .unwrap_or(false);
+        let mem_params = MemorySearchParams {
+            tags: params.tags.as_deref(),
+            min_importance: params.min_importance,
+            max_age_days: params.max_age_days,
+            decay_aware: params.decay_aware.unwrap_or(false),
+            project: params.project.as_deref(),
+        };
 
         match collection {
             "documents" => {
                 self.search_documents(query, limit, path_excludes, mode, expand)
                     .await
             }
-            "memory" => {
-                self.search_memory(
-                    query,
-                    limit,
-                    mode,
-                    MemorySearchParams {
-                        tags: params.tags.as_deref(),
-                        min_importance: params.min_importance,
-                        max_age_days: params.max_age_days,
-                        decay_aware: params.decay_aware.unwrap_or(false),
-                        project: params.project.as_deref(),
-                    },
-                )
-                .await
-            }
+            "memory" => self.search_memory(query, limit, mode, mem_params).await,
             "all" => {
                 let doc_result = self
                     .search_documents(query, limit, path_excludes, mode, expand)
                     .await;
-                let memory_result = self
-                    .search_memory(
-                        query,
-                        limit,
-                        mode,
-                        MemorySearchParams {
-                            tags: params.tags.as_deref(),
-                            min_importance: params.min_importance,
-                            max_age_days: params.max_age_days,
-                            decay_aware: params.decay_aware.unwrap_or(false),
-                            project: params.project.as_deref(),
-                        },
-                    )
-                    .await;
+                let memory_result = self.search_memory(query, limit, mode, mem_params).await;
                 format!("## Documents\n\n{doc_result}\n\n## Memory\n\n{memory_result}")
             }
             other => status(
                 "❌",
                 "Error",
-                &format!(
-                    "invalid collection: '{other}'. Use 'documents', 'memory', or 'all'"
-                ),
+                &format!("invalid collection: '{other}'. Use 'documents', 'memory', or 'all'"),
             ),
         }
     }
@@ -137,34 +134,46 @@ impl McpServer {
         mode: SearchMode,
         expand: bool,
     ) -> String {
-        if !self.state.indexing_complete.load(Ordering::Relaxed) {
-            return status(
-                "⏳",
-                "Indexing in progress",
-                "document index is still building, try again shortly",
-            );
-        }
-
-        if query.trim().is_empty() {
-            return status(
+        match self
+            .collect_document_hits(query, limit, path_excludes, mode, expand, 2.0)
+            .await
+        {
+            Err(reason) => status("ℹ️", "Info", &reason),
+            Ok(hits) if hits.is_empty() => status(
                 "ℹ️",
-                "No query",
-                "provide a query to search documents",
-            );
+                "No results",
+                &format!("no documents matching '{query}'"),
+            ),
+            Ok(hits) => format_document_results(&hits),
         }
+    }
 
+    pub(crate) async fn collect_document_hits(
+        &self,
+        query: &str,
+        limit: usize,
+        path_excludes: Option<&[String]>,
+        mode: SearchMode,
+        expand: bool,
+        original_weight: f64,
+    ) -> Result<Vec<SearchHit>, String> {
+        if !self.state.indexing_complete.load(Ordering::Relaxed) {
+            return Err("document index is still building, try again shortly".to_string());
+        }
+        if query.trim().is_empty() {
+            return Err("provide a query to search documents".to_string());
+        }
         let docs = self.state.documents.lock().await.clone();
         if docs.is_empty() {
-            return status("ℹ️", "No documents", "no documents indexed yet");
+            return Ok(Vec::new());
         }
-
         let filtered: HashMap<String, Document> = docs
             .iter()
             .filter(|(_, d)| !is_path_excluded(&d.path, path_excludes))
             .map(|(id, d)| (id.clone(), d.clone()))
             .collect();
 
-        let mut results = match mode {
+        let mut hits = match mode {
             SearchMode::Bm25 | SearchMode::Fts => {
                 self.bm25_search_docs(query, limit, &filtered).await
             }
@@ -175,7 +184,7 @@ impl McpServer {
             SearchMode::Hybrid => {
                 let expand_active = expand || self.state.config.query_expansion_enabled;
                 match self
-                    .hybrid_search_docs(query, limit, &filtered, expand_active)
+                    .hybrid_search_docs(query, limit, &filtered, expand_active, original_weight)
                     .await
                 {
                     Some(r) => r,
@@ -183,7 +192,11 @@ impl McpServer {
                 }
             }
         };
+        self.annotate_context(&mut hits);
+        Ok(hits)
+    }
 
+    fn annotate_context(&self, hits: &mut [SearchHit]) {
         let tree = crate::context_tree::ContextTree::new(
             self.state
                 .config
@@ -191,21 +204,17 @@ impl McpServer {
                 .join(".meta")
                 .join("context.json"),
         );
-        for r in &mut results {
-            if !r.path.is_empty() {
-                r.context = tree.describe(&r.path);
+        for hit in hits.iter_mut() {
+            if let Some(path) = &hit.path {
+                if !path.is_empty() {
+                    if let Some(ctx) = tree.describe(path) {
+                        if let Some(obj) = hit.metadata.as_object_mut() {
+                            obj.insert("context".to_string(), serde_json::json!(ctx));
+                        }
+                    }
+                }
             }
         }
-
-        if results.is_empty() {
-            return status(
-                "ℹ️",
-                "No results",
-                &format!("no documents matching '{query}'"),
-            );
-        }
-
-        format_document_results(&results)
     }
 
     async fn bm25_search_docs(
@@ -213,7 +222,7 @@ impl McpServer {
         query: &str,
         limit: usize,
         docs: &HashMap<String, Document>,
-    ) -> Vec<ScoredDocument> {
+    ) -> Vec<SearchHit> {
         let query_tokens = tokenize(query);
         let results = if self.state.bm25_ready.load(Ordering::Relaxed) {
             self.state
@@ -229,13 +238,17 @@ impl McpServer {
             .into_iter()
             .filter_map(|sr| {
                 let doc = docs.get(&sr.id)?;
-                Some(ScoredDocument {
+                Some(SearchHit {
                     id: sr.id,
-                    path: doc.path.clone(),
-                    score: sr.score,
+                    uri: None,
+                    path: Some(doc.path.clone()),
+                    title: Some(doc_title(doc)),
                     snippet: extract_query_snippet(&doc.content, query),
-                    detail: None,
-                    context: None,
+                    score: sr.score,
+                    metadata: serde_json::json!({
+                        "source": "document",
+                        "mode": "bm25",
+                    }),
                 })
             })
             .take(limit)
@@ -247,7 +260,7 @@ impl McpServer {
         query: &str,
         limit: usize,
         docs: &HashMap<String, Document>,
-    ) -> Option<Vec<ScoredDocument>> {
+    ) -> Option<Vec<SearchHit>> {
         let db = self.state.doc_db.clone()?;
         let cfg = &self.state.config;
         let client = OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
@@ -259,17 +272,21 @@ impl McpServer {
             .search_with_embedding(&conn_guard, &query_emb, limit * 3)
             .ok()?;
         drop(conn_guard);
-        let out: Vec<ScoredDocument> = results
+        let out: Vec<SearchHit> = results
             .into_iter()
             .filter_map(|r| {
                 let doc = docs.get(&r.id)?;
-                Some(ScoredDocument {
+                Some(SearchHit {
                     id: r.id,
-                    path: doc.path.clone(),
-                    score: r.score,
+                    uri: None,
+                    path: Some(doc.path.clone()),
+                    title: Some(doc_title(doc)),
                     snippet: extract_query_snippet(&doc.content, query),
-                    detail: Some("semantic".to_string()),
-                    context: None,
+                    score: r.score,
+                    metadata: serde_json::json!({
+                        "source": "document",
+                        "mode": "semantic",
+                    }),
                 })
             })
             .take(limit)
@@ -283,7 +300,8 @@ impl McpServer {
         limit: usize,
         docs: &HashMap<String, Document>,
         expand: bool,
-    ) -> Option<Vec<ScoredDocument>> {
+        original_weight: f64,
+    ) -> Option<Vec<SearchHit>> {
         let db = self.state.doc_db.clone()?;
         let cfg = &self.state.config;
         let fts5 = FTS5Search::new("").ok()?;
@@ -294,7 +312,8 @@ impl McpServer {
         };
         let key = resolve_api_key(&cfg.embedding_base_url);
         let client =
-            OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model).with_api_key(key);
+            OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
+                .with_api_key(key);
         let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model));
         let reranker = if cfg.use_reranker {
             Some(Reranker::http(
@@ -313,9 +332,10 @@ impl McpServer {
                 resolve_api_key(&cfg.query_expansion_base_url),
             );
             match expander.expand(query).await {
-                Some(exp) if !exp.is_empty() => {
-                    engine.search_expanded(&db, query, &exp, limit, docs).await.ok()
-                }
+                Some(exp) if !exp.is_empty() => engine
+                    .search_expanded(&db, query, &exp, limit, docs, original_weight)
+                    .await
+                    .ok(),
                 _ => None,
             }
         } else {
@@ -325,24 +345,23 @@ impl McpServer {
             Some(r) => r,
             None => engine.search(&db, query, limit, docs).await.ok()?,
         };
-        let out: Vec<ScoredDocument> = results
+        let out: Vec<SearchHit> = results
             .into_iter()
-            .filter_map(|r| hybrid_result_to_scored(r, query, docs))
+            .filter_map(|r| hybrid_result_to_hit(r, query, docs))
             .take(limit)
             .collect();
         (!out.is_empty()).then_some(out)
     }
 
-    /// Search memory blocks with filtering and BM25/FTS/hybrid ranking.
-    pub(crate) async fn search_memory(
+    /// Ranked memory blocks with computed query score.
+    pub(crate) async fn collect_memory_ranked(
         &self,
         query: &str,
         limit: usize,
         mode: SearchMode,
-        params: MemorySearchParams<'_>,
-    ) -> String {
+        params: &MemorySearchParams<'_>,
+    ) -> Result<Vec<(MemoryBlock, f64)>, String> {
         let store = self.state.memory_store.lock().await;
-
         let filters = ListFilters {
             scope: Some("all".to_string()),
             project: params.project.map(|p| p.to_string()),
@@ -350,37 +369,33 @@ impl McpServer {
             include_event_logs: false,
             ..Default::default()
         };
+        let blocks = store
+            .list_blocks(&filters)
+            .map_err(|e| format!("memory list failed: {e}"))?;
 
-        let blocks = match store.list_blocks(&filters) {
-            Ok(blocks) => blocks,
-            Err(e) => return status("❌", "Error", &format!("memory list failed: {e}")),
-        };
-
-        let mut candidates: Vec<MemoryBlock> = blocks;
-
-        if !query.is_empty() {
-            let texts: Vec<String> = candidates
+        let mut ranked: Vec<(MemoryBlock, f64)> = if query.is_empty() {
+            blocks.into_iter().map(|b| (b, 0.0)).collect()
+        } else {
+            let texts: Vec<String> = blocks
                 .iter()
                 .map(|b| format!("{} {} {}", b.label, b.description, b.content))
                 .collect();
-            let ranked = rank_texts(&texts, query, mode, usize::MAX);
-            candidates = ranked
+            let order = rank_texts(&texts, query, mode, usize::MAX);
+            order
                 .into_iter()
-                .filter_map(|(idx, _)| candidates.get(idx).cloned())
-                .collect();
-        }
+                .filter_map(|(idx, score)| blocks.get(idx).cloned().map(|b| (b, score)))
+                .collect()
+        };
 
         if let Some(tags) = params.tags {
-            candidates.retain(|b| tags.iter().all(|t| b.tags.contains(t)));
+            ranked.retain(|(b, _)| tags.iter().all(|t| b.tags.contains(t)));
         }
-
         if let Some(min_imp) = params.min_importance {
-            candidates.retain(|b| b.importance >= min_imp);
+            ranked.retain(|(b, _)| b.importance >= min_imp);
         }
-
         if let Some(max_days) = params.max_age_days {
             let now = chrono::Utc::now();
-            candidates.retain(|b| {
+            ranked.retain(|(b, _)| {
                 let ts = b.last_accessed.as_deref().or(b.created_at.as_deref());
                 match ts {
                     Some(ts_str) => match chrono::DateTime::parse_from_rfc3339(ts_str) {
@@ -397,48 +412,131 @@ impl McpServer {
                 }
             });
         }
-
         if params.decay_aware {
-            apply_decay_scoring(&mut candidates);
+            let mut blocks: Vec<MemoryBlock> = ranked.into_iter().map(|(b, _)| b).collect();
+            apply_decay_scoring(&mut blocks);
+            ranked = blocks.into_iter().map(|b| {
+                let s = b.decay_score;
+                (b, s)
+            }).collect();
         }
+        ranked.truncate(limit);
+        Ok(ranked)
+    }
 
-        candidates.truncate(limit);
+    pub(crate) async fn collect_memory_hits(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: SearchMode,
+        params: &MemorySearchParams<'_>,
+    ) -> Result<Vec<SearchHit>, String> {
+        let ranked = self.collect_memory_ranked(query, limit, mode, params).await?;
+        let store = self.state.memory_store.lock().await;
+        for (block, _) in &ranked {
+            let _ = store.increment_frequency(&block.label);
+        }
+        Ok(ranked
+            .into_iter()
+            .map(|(b, score)| memory_block_to_hit(&b, score))
+            .collect())
+    }
 
-        if candidates.is_empty() {
+    /// Search memory blocks with filtering and BM25/FTS/hybrid ranking.
+    pub(crate) async fn search_memory(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: SearchMode,
+        params: MemorySearchParams<'_>,
+    ) -> String {
+        let ranked = match self
+            .collect_memory_ranked(query, limit, mode, &params)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return status("❌", "Error", &e),
+        };
+        if ranked.is_empty() {
             return status(
                 "ℹ️",
                 "No results",
                 &format!("no memory blocks matching '{query}'"),
             );
         }
-
-        for block in &candidates {
-            let _ = store.increment_frequency(&block.label);
+        {
+            let store = self.state.memory_store.lock().await;
+            for (block, _) in &ranked {
+                let _ = store.increment_frequency(&block.label);
+            }
         }
-
-        format_matched_blocks(&candidates, params.decay_aware)
+        let blocks: Vec<MemoryBlock> = ranked.into_iter().map(|(b, _)| b).collect();
+        format_matched_blocks(&blocks, params.decay_aware)
     }
 }
 
-fn hybrid_result_to_scored(
+pub(crate) fn memory_block_to_hit(block: &MemoryBlock, score: f64) -> SearchHit {
+    SearchHit {
+        id: block.label.clone(),
+        uri: Some(format!("memory://{}", block.label)),
+        path: None,
+        title: Some(block.label.clone()),
+        snippet: preview(&block.content, SNIPPET_MAX_LEN),
+        score,
+        metadata: serde_json::json!({
+            "source": "memory",
+            "label": block.label,
+            "description": block.description,
+            "tags": block.tags,
+            "scope": block.scope,
+            "project": block.project,
+            "importance": block.importance,
+            "durability": block.durability,
+            "memory_type": block.memory_type,
+            "updated_at": block.updated_at.clone().or_else(|| block.last_accessed.clone()).or_else(|| block.created_at.clone()),
+        }),
+    }
+}
+
+fn doc_title(doc: &Document) -> String {
+    doc.path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| doc.id.clone())
+}
+
+fn hybrid_result_to_hit(
     r: HybridResult,
     query: &str,
     docs: &HashMap<String, Document>,
-) -> Option<ScoredDocument> {
+) -> Option<SearchHit> {
     let doc = docs.get(&r.id)?;
     let snippet = r
         .snippet
         .unwrap_or_else(|| extract_query_snippet(&doc.content, query));
-    Some(ScoredDocument {
+    let mut metadata = serde_json::json!({
+        "source": "document",
+        "mode": "hybrid",
+        "signals": {
+            "bm25": r.bm25_score,
+            "fts5": r.fts5_score,
+            "semantic": r.semantic_score,
+            "rerank": r.rerank_score,
+        },
+    });
+    if !r.matched_queries.is_empty() {
+        metadata["variants"] = serde_json::json!(r.matched_queries);
+    }
+    Some(SearchHit {
         id: r.id,
-        path: doc.path.clone(),
-        score: r.score,
+        uri: None,
+        path: Some(doc.path.clone()),
+        title: Some(doc_title(doc)),
         snippet,
-        detail: Some(format!(
-            "bm25={:.3} fts={:.3} sem={:.3} rerank={:.3}",
-            r.bm25_score, r.fts5_score, r.semantic_score, r.rerank_score
-        )),
-        context: None,
+        score: r.score,
+        metadata,
     })
 }
 
@@ -471,16 +569,6 @@ fn apply_decay_scoring(blocks: &mut [MemoryBlock]) {
 // ---------------------------------------------------------------------------
 // Document search helpers
 // ---------------------------------------------------------------------------
-
-/// A scored document result ready for formatting.
-struct ScoredDocument {
-    id: String,
-    path: String,
-    score: f64,
-    snippet: String,
-    detail: Option<String>,
-    context: Option<String>,
-}
 
 /// Check if a document path should be excluded.
 fn is_path_excluded(path: &str, custom_excludes: Option<&[String]>) -> bool {
@@ -516,7 +604,7 @@ fn build_bm25_from_docs(
 }
 
 /// Extract a snippet around the first query term match.
-fn extract_query_snippet(content: &str, query: &str) -> String {
+pub(crate) fn extract_query_snippet(content: &str, query: &str) -> String {
     let content_lower = content.to_lowercase();
     let terms: Vec<&str> = query.split_whitespace().collect();
 
@@ -539,20 +627,33 @@ fn extract_query_snippet(content: &str, query: &str) -> String {
     format!("{}{suffix}", &content[..end])
 }
 
-/// Format scored document results into markdown output.
-fn format_document_results(results: &[ScoredDocument]) -> String {
+/// Format structured hits into markdown output.
+fn format_document_results(results: &[SearchHit]) -> String {
     let mut output = String::with_capacity(results.len() * 150);
     for (i, r) in results.iter().enumerate() {
         use std::fmt::Write;
         let _ = writeln!(output, "### {}. {} (score: {:.4})", i + 1, r.id, r.score);
-        if !r.path.is_empty() {
-            let _ = writeln!(output, "**Path**: {}", r.path);
+        if let Some(path) = r.path.as_deref().filter(|p| !p.is_empty()) {
+            let _ = writeln!(output, "**Path**: {path}");
         }
-        if let Some(detail) = &r.detail {
-            let _ = writeln!(output, "**Signals**: {detail}");
+        if let Some(signals) = r.metadata.get("signals").and_then(|s| s.as_object()) {
+            let parts: Vec<String> = signals
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v))
+                .collect();
+            let _ = writeln!(output, "**Signals**: {}", parts.join(" "));
         }
-        if let Some(context) = &r.context {
+        if let Some(context) = r.metadata.get("context").and_then(|c| c.as_str()) {
             let _ = writeln!(output, "**Context**: {context}");
+        }
+        if let Some(variants) = r.metadata.get("variants").and_then(|v| v.as_array()) {
+            let labels: Vec<String> = variants
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            if !labels.is_empty() {
+                let _ = writeln!(output, "**Variants**: {}", labels.join(", "));
+            }
         }
         let _ = writeln!(output, "> {}", r.snippet.replace('\n', "\n> "));
         output.push('\n');

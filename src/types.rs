@@ -500,6 +500,8 @@ pub struct HybridResult {
     pub rerank_score: f64,
     #[serde(default)]
     pub snippet: Option<String>,
+    #[serde(default)]
+    pub matched_queries: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

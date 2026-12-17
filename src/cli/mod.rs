@@ -5,6 +5,7 @@
 
 use clap::{Parser, Subcommand};
 
+pub mod agent_cmd;
 pub mod common;
 pub mod doctor_cmd;
 pub mod formatter;
@@ -20,7 +21,8 @@ pub mod workspace_cmd;
 #[command(
     name = "openkb",
     version,
-    about = "Memory and knowledge engine for AI coding assistants"
+    about = "Memory and knowledge engine for AI coding assistants",
+    after_help = "COMMON AGENT WORKFLOWS:\n  openkb query 'question about docs or past decisions' --json\n  openkb get <uri-or-label> --lines 1:80 --json\n  openkb add <file|url|sqlite://path|postgres://url> [--site --depth 2]\n  openkb list resources --json\n  openkb memory recall --trigger session_start\n  openkb doctor --json\n  openkb serve --http --daemon --port 7777"
 )]
 pub struct Cli {
     /// Output as JSON instead of text.
@@ -39,6 +41,12 @@ pub enum Commands {
     Memory(memory_cmd::MemoryArgs),
     /// Search documents and memory blocks.
     Search(search_cmd::SearchArgs),
+    /// One-shot high-quality hybrid search (expansion + RRF + rerank).
+    Query(agent_cmd::QueryArgs),
+    /// Fetch document/resource/memory content by URI, path, id, or label.
+    Get(agent_cmd::GetArgs),
+    /// List resources, documents, or memory blocks.
+    List(agent_cmd::ListArgs),
     /// System management (status, index, onboarding).
     System(system_cmd::SystemArgs),
     /// Workspace operations (VFS, resources, skills, peers).
