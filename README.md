@@ -1,0 +1,122 @@
+# openkb
+
+Local knowledge and memory engine for AI coding assistants and LLM agents. Single Rust binary, SQLite storage, MCP server (stdio + HTTP), CLI, and thin REST API.
+
+## Quick start
+
+```bash
+cargo install --path . --force
+
+openkb doctor                       # check LLM services, index, cache, memory counts
+openkb query "how does auth work"   # smart hybrid: expansion + BM25/vector + rerank
+openkb search "error pattern" --mode hybrid --json
+openkb get viking://resources/docs/a.md --lines 1:80 --json
+openkb add https://example.com --site --depth 1 --max-pages 20
+openkb add --db-url sqlite:///tmp/app.db --table users
+openkb list resources --json
+openkb serve                        # MCP on stdio (default)
+openkb serve --http --daemon --port 7777   # shared HTTP daemon
+openkb serve --status
+openkb serve --stop
+openkb install --agent claude,codex,gemini,opencode --dry-run
+openkb install --agent all
+```
+
+### Zero-config model services
+
+Defaults target a local omlx server at `http://127.0.0.1:8001/v1`; the bearer key is resolved from `OPENKB_API_KEY` / `OPENAI_API_KEY`, else `auth.api_key` in `~/.omlx/settings.json` (only for localhost URLs). Every service degrades gracefully to BM25 when unreachable or unauthorized.
+
+| Purpose | Default model | Env overrides |
+| --- | --- | --- |
+| Embedding | `Qwen3-Embedding-0.6B-bf16` (1024-dim) | `OPENKB_EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `OPENAI_BASE_URL` |
+| Reranker (`POST /rerank`) | `Qwen3-Reranker-0.6B-4bit` | `OPENKB_RERANK_BASE_URL`, `OPENKB_RERANK_MODEL` |
+| Query expansion (`POST /chat/completions`) | `qmd-query-expansion-1.7B-mlx-mixed-4-6` | `OPENKB_QUERY_EXPANSION_BASE_URL`, `OPENKB_QUERY_EXPANSION_MODEL`, `OPENKB_QUERY_EXPANSION=1` |
+
+Other env vars: `SEARCH_ROOT`, `SEARCH_DB` (default `~/.cache/openkb/index.sqlite`), `OPENKB_VFS_ROOT` (default `~/.cache/openkb/vfs`), `OPENKB_CACHE_DIR`, `OPENKB_HTTP_PORT`, `SEARCH_RERANKER=false`.
+
+## Agents / LLM usage
+
+### MCP tools
+
+`openkb serve` exposes both agent-facing tools and backward-compatible tools.
+
+| Tool | Use when | Key parameters | Example |
+| --- | --- | --- | --- |
+| `openkb_search` | Question about docs, past decisions, preferences, error patterns | `query`, `collection` (documents/memory/all), `kind`, `tags`, `project`, `mode`, `top_k`, `expand` | `{"query":"login error","collection":"all","top_k":5}` |
+| `openkb_query` | Best-quality one-shot search (lex/vec/hyde expansion + RRF + rerank) | `query`, `collection`, `top_k`, `expand`, `query_weight` | `{"query":"how to deploy","expand":true,"top_k":5}` |
+| `openkb_get` | Read full content after search narrowed candidates | `target` (id/path/`viking://` URI/`memory://` label), `lines` `"A:B"`, `chunk` | `{"target":"viking://resources/docs/a.md","lines":"10:40"}` |
+| `openkb_add` | Ingest files, URLs, crawled sites, feeds, sqlite/postgres | `source`, `to`, `description`, `tags`, `watch_interval`, `site`, `depth`, `max_pages`, `delay_ms`, `same_prefix`, `sitemap`, `query`, `table`, `url_env`, `db_url` | `{"source":"https://example.com","site":true,"depth":2}` |
+| `openkb_list` | Discover available resources/docs/memory | `kind` (resources/docs/memory/all), `limit`, `project`, `tags` | `{"kind":"resources","limit":20}` |
+| `openkb_memory` | Session recall, durable memory, distill, handoff | `action` (remember/set/recall/get/list/distill/handoff/...), `label`, `content`, `tags`, `trigger` | `{"action":"recall","trigger":"session_start"}` |
+
+Legacy tools remain: `search`, `memory`, `system`, `ctx_execute`, `ctx_fetch`, `workspace`. New tools return consistent JSON: `{"status":"ok","count":N,"results":[{"id","uri","path","title","snippet","score","metadata"}...]}` where `metadata` carries source, signals, context annotations, query variants, resource description/tags, and timestamps. The MCP `initialize` response includes usage instructions ("search/query → get → cite", recall/remember workflow).
+
+### CLI
+
+`--json` prints only JSON to stdout; diagnostics go to stderr; exit code 0 on success, 1 on failure.
+
+```bash
+openkb query "how to deploy" --top-k 5 --json
+openkb query "login bug" --no-expand
+openkb search "pattern" --collection memory --mode bm25
+openkb get docs/a.md --lines 10:40 --chunk 0
+openkb add notes.md --description "notes" --tags '["docs"]'
+openkb add --config sources.yaml
+openkb add https://example.com/feed.xml --max-pages 20
+openkb add --url-env OPENKB_DB_URL --table orders --query "SELECT id, total FROM orders"
+openkb list memory --project myproj --json
+openkb doctor --json
+openkb serve --http --daemon --port 7777
+openkb install --agent claude,codex,gemini,opencode
+```
+
+### HTTP endpoints
+
+Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost only). JSON over POST unless noted:
+
+- `GET /health`
+- `POST /mcp` — JSON-RPC 2.0 (streamable HTTP style; `initialize`, `tools/list`, `tools/call`)
+- `POST /openkb/search`, `/openkb/query`, `/openkb/get`, `/openkb/add`, `/openkb/list`, `/openkb/memory`
+- Aliases: `POST /query`, `POST /get`
+- Legacy/REST: `POST /search`, `POST /memory/search`, `POST /resources/add`
+
+### Skills, hooks, and client installers
+
+- `skills/openkb/SKILL.md` — agent skill (triggers, workflow, tool table, CLI examples, memory rules); `references/mcp-setup.md` — per-client MCP setup.
+- `integrations/claude/` — Claude Code plugin (`.claude-plugin/plugin.json`, `.mcp.json`, skill, `/openkb-*` commands, SessionStart/PreCompact/SessionEnd hooks).
+- `integrations/codex/`, `integrations/gemini/` (incl. Gemini extension), `integrations/opencode/`.
+- `openkb install --agent all [--dry-run]` merges configs with backups and is idempotent.
+
+## Resources: documents, crawling, and remote DBs
+
+`openkb add` (alias `openkb ingest`) and MCP `openkb_add` / `workspace` `ingest` support:
+
+- **Batch**: repeated sources on CLI or `--config sources.yaml` (`sources:` list with `source`, `description`, `tags`, `to`, `watch_interval`, crawl/DB options). Also URL lists and sitemap.xml / RSS / Atom feed URLs.
+- **File conversion**: markdown/text/code as-is; HTML → title/meta/canonical + body markdown (script/style/nav/footer removed); JSON → markdown tables/readable key lines; CSV → markdown tables.
+- **Crawling**: `--site`, `--depth`, `--max-pages`, `--delay-ms` (default 1000ms sequential), `--same-prefix`, `--sitemap` (default true), explicit User-Agent, `robots.txt` Disallow/Allow respected, HTML text extraction with canonical/URL metadata, conditional fetch (`ETag`/`If-None-Match`, `Last-Modified`/`If-Modified-Since`) skipping unchanged pages, 404/410 removal, `watch_interval` re-crawl via `refresh`.
+- **Databases (read-only)**: `sqlite:///path.db` and `postgres://user:pass@host:5432/db`. `--table`, `--query` (SELECT/WITH only; write keywords rejected), `--db-url`, `--url-env NAME` for credentials from env. Large tables are chunked into markdown tables with column headers. Passwords are redacted from stored metadata, errors, and output. `mysql://` is not supported in this build and returns a clear error.
+- **Indexing**: ingest/refresh syncs VFS resource documents into the FTS5/BM25/embedding index (`sync_vfs_index`), and server boot indexes VFS resources alongside `SEARCH_ROOT`.
+
+## Architecture (Clean Architecture)
+
+`cli` → `server` (MCP stdio/HTTP, REST) → handlers/use-cases → domain modules (`memory_blocks`, `resources`, `vfs`, `skills`, `peers`, `semantic`, `hybrid`, `reranker`, `query_expansion`, `chunker`, `context_tree`, `memory_search`) → infrastructure (`rusqlite`, `reqwest`, `postgres`). Dependencies point inward only.
+
+## Compared to OpenViking and QMD
+
+| Capability | openkb | OpenViking | QMD |
+| --- | --- | --- | --- |
+| Hybrid retrieval | BM25 + FTS5 + vector + RRF + reranker + rank-aware blending | vector + keyword | BM25/vector + reranker + typed expansion |
+| Query expansion | lex/vec/hyde variants with weighted RRF (opt-in) | limited | yes |
+| Memory blocks | 2,383+ blocks, recall/distill/handoff, decay/consolidation | yes | session indexing |
+| VFS/resources | local files/dirs, URLs, website crawler (robots/sitemap/ETag), sqlite/postgres | yes (viking://) | local docs |
+| Skills/peers | VFS-backed SKILL.md + peer registry | yes | skills docs |
+| Transports | stdio MCP + HTTP MCP + REST + CLI | MCP via plugin proxy | stdio MCP + HTTP daemon |
+| Zero-config models | local omlx auto-discovery + graceful BM25 fallback | server deployment | local models |
+
+## Testing
+
+```bash
+cargo test
+```
+
+Unit/integration tests are hermetic: local TCP mock servers for HTTP/rerank/crawler, local sqlite fixtures for DB ingestion, temp dirs for VFS/memory.

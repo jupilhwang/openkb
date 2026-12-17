@@ -1,0 +1,4 @@
+<!-- openkb:start -->
+## openkb knowledge & memory
+Use the `openkb` skill. For docs, past decisions, preferences, or error patterns call `openkb_search` or `openkb_query`, then `openkb_get` before answering and cite sources. At session start use `openkb_memory` recall; store durable facts with remember/distill/handoff. Never answer from snippets alone.
+<!-- openkb:end -->

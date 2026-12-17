@@ -1,0 +1,2 @@
+description = "Recall openkb session context"
+prompt = "Use the openkb MCP server. Call openkb_memory with action='recall' and trigger='session_start', then summarize relevant preferences, snapshots, and error patterns."

@@ -10,6 +10,7 @@ pub mod common;
 pub mod doctor_cmd;
 pub mod formatter;
 pub mod ingest_cmd;
+pub mod install_cmd;
 pub mod memory_cmd;
 pub mod search_cmd;
 pub mod serve_cmd;
@@ -53,6 +54,8 @@ pub enum Commands {
     Workspace(workspace_cmd::WorkspaceArgs),
     /// Ingest files, URLs, sites, feeds, or databases (alias: ingest).
     Add(ingest_cmd::IngestArgs),
+    /// Install MCP config, skills, instructions, and hooks for agent clients.
+    Install(install_cmd::InstallArgs),
     /// Health check for LLM services, index, cache, and memory counts.
     Doctor,
     /// Start the MCP server on stdio (default) or HTTP transport.

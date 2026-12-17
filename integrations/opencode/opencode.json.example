@@ -1,0 +1,10 @@
+{
+  "mcp": {
+    "openkb": {
+      "type": "local",
+      "command": ["openkb", "serve"],
+      "enabled": true,
+      "timeout": 15000
+    }
+  }
+}

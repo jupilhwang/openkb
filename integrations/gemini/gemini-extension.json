@@ -1,0 +1,12 @@
+{
+  "name": "openkb",
+  "version": "0.1.0",
+  "description": "Local knowledge and memory engine MCP server + skill for Gemini CLI",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "openkb": {
+      "command": "openkb",
+      "args": ["serve"]
+    }
+  }
+}

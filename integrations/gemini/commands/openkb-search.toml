@@ -1,0 +1,2 @@
+description = "Search openkb knowledge and memory"
+prompt = "Use the openkb MCP server. Call openkb_query with query='{{args}}' and top_k=5, then openkb_get on the best results before answering with citations."

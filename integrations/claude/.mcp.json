@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "openkb": {
+      "command": "openkb",
+      "args": ["serve"]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "name": "openkb",
+  "version": "0.1.0",
+  "description": "Local knowledge and memory engine tools (openkb_search, openkb_query, openkb_get, openkb_memory, openkb_add, openkb_list) with session hooks."
+}
