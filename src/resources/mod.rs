@@ -76,6 +76,7 @@ pub struct IngestOptions {
     pub table: Option<String>,
     pub url_env: Option<String>,
     pub db_url: Option<String>,
+    pub exclude: Vec<String>,
 }
 
 impl IngestOptions {
@@ -90,6 +91,7 @@ impl IngestOptions {
             "query": self.query,
             "table": self.table,
             "url_env": self.url_env,
+            "exclude": self.exclude,
         })
     }
 
@@ -105,6 +107,15 @@ impl IngestOptions {
             query: get_str("query"),
             table: get_str("table"),
             url_env: get_str("url_env"),
+            exclude: v
+                .get("exclude")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -215,12 +226,17 @@ fn ensure_resources_prefix(rel: String) -> String {
     }
 }
 
-fn copy_dir_into(vfs: &VirtualFs, src: &Path, target_rel: &str) -> Result<(), ResourceError> {
+fn copy_dir_into(
+    vfs: &VirtualFs,
+    src: &Path,
+    target_rel: &str,
+    excludes: &[String],
+) -> Result<(), ResourceError> {
     std::fs::create_dir_all(vfs.resolve(target_rel)?)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
+        if name == ".git" || excludes.iter().any(|ex| ex == &name) {
             continue;
         }
         let path = entry.path();
@@ -230,7 +246,7 @@ fn copy_dir_into(vfs: &VirtualFs, src: &Path, target_rel: &str) -> Result<(), Re
             continue;
         }
         if file_type.is_dir() {
-            copy_dir_into(vfs, &path, &child_target)?;
+            copy_dir_into(vfs, &path, &child_target, excludes)?;
         } else if file_type.is_file() {
             let bytes = std::fs::read(&path)?;
             match convert::convert_file_content(&child_target, &bytes) {
@@ -296,11 +312,23 @@ pub async fn ingest(
         )
         .await?
     } else if is_git_source(trimmed) {
-        ingest_git(vfs, trimmed, opts.to.as_deref(), &opts.description)?
+        ingest_git_with_excludes(
+            vfs,
+            trimmed,
+            opts.to.as_deref(),
+            &opts.description,
+            &opts.exclude,
+        )?
     } else if trimmed.contains("://") {
         return Err(ResourceError::UnsupportedSource(trimmed.to_string()));
     } else {
-        ingest_local(vfs, Path::new(trimmed), opts.to.as_deref(), &opts.description)?
+        ingest_local_with_excludes(
+            vfs,
+            Path::new(trimmed),
+            opts.to.as_deref(),
+            &opts.description,
+            &opts.exclude,
+        )?
     };
     record.tags = opts.tags.clone();
     record.watch_interval = opts.watch_interval;
@@ -313,6 +341,16 @@ pub fn ingest_local(
     path: &Path,
     to: Option<&str>,
     description: &str,
+) -> Result<ResourceRecord, ResourceError> {
+    ingest_local_with_excludes(vfs, path, to, description, &[])
+}
+
+pub fn ingest_local_with_excludes(
+    vfs: &VirtualFs,
+    path: &Path,
+    to: Option<&str>,
+    description: &str,
+    excludes: &[String],
 ) -> Result<ResourceRecord, ResourceError> {
     let src = std::fs::canonicalize(path)
         .map_err(|_| ResourceError::InvalidTarget(format!("path not found: {}", path.display())))?;
@@ -360,7 +398,7 @@ pub fn ingest_local(
             _ => format!("resources/{dir_name}"),
         };
         let target_rel = ensure_resources_prefix(target_rel);
-        copy_dir_into(vfs, &src, &target_rel)?;
+        copy_dir_into(vfs, &src, &target_rel, excludes)?;
         Ok(new_record(
             format!("viking://{target_rel}"),
             src.to_string_lossy().into_owned(),
@@ -382,6 +420,16 @@ pub fn ingest_git(
     to: Option<&str>,
     description: &str,
 ) -> Result<ResourceRecord, ResourceError> {
+    ingest_git_with_excludes(vfs, url, to, description, &[])
+}
+
+pub fn ingest_git_with_excludes(
+    vfs: &VirtualFs,
+    url: &str,
+    to: Option<&str>,
+    description: &str,
+    excludes: &[String],
+) -> Result<ResourceRecord, ResourceError> {
     let tmp = std::env::temp_dir().join(format!("openkb-git-{}", ulid::Ulid::new()));
     let output = std::process::Command::new("git")
         .args(["clone", "--depth", "1", url])
@@ -399,7 +447,7 @@ pub fn ingest_git(
         _ => format!("resources/{}", derive_repo_name(url)),
     };
     let target_rel = ensure_resources_prefix(target_rel);
-    let copy_result = copy_dir_into(vfs, &tmp, &target_rel);
+    let copy_result = copy_dir_into(vfs, &tmp, &target_rel, excludes);
     let _ = std::fs::remove_dir_all(&tmp);
     copy_result?;
     Ok(new_record(
@@ -722,13 +770,20 @@ pub async fn refresh_due(
             .unwrap_or(&record.uri)
             .to_string();
         let mut updated = match record.kind.as_str() {
-            "file" | "dir" => ingest_local(
+            "file" | "dir" => ingest_local_with_excludes(
                 vfs,
                 Path::new(&record.source),
                 Some(&record.uri),
                 &record.description,
+                &opts.exclude,
             )?,
-            "git" => ingest_git(vfs, &record.source, Some(&record.uri), &record.description)?,
+            "git" => ingest_git_with_excludes(
+                vfs,
+                &record.source,
+                Some(&record.uri),
+                &record.description,
+                &opts.exclude,
+            )?,
             "url" | "feed" | "sitemap" => {
                 ingest_url_with_opts(
                     vfs,
@@ -1100,6 +1155,40 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all.contains("site refresh body"), "got: {all}");
+    }
+
+
+    #[test]
+    fn dir_ingest_respects_repeatable_exclude_names() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("notes");
+        fs::create_dir_all(src.join("trash/deep")).unwrap();
+        fs::create_dir_all(src.join("sub/trash")).unwrap();
+        fs::write(src.join("keep.md"), "keep").unwrap();
+        fs::write(src.join(".DS_Store"), "junk").unwrap();
+        fs::write(src.join("trash/del.md"), "deleted").unwrap();
+        fs::write(src.join("trash/deep/del2.md"), "deleted").unwrap();
+        fs::write(src.join("sub/keep2.md"), "keep2").unwrap();
+        fs::write(src.join("sub/.DS_Store"), "junk").unwrap();
+        fs::write(src.join("sub/trash/old.md"), "old").unwrap();
+        let (_d, vfs) = vfs();
+        let excludes = vec!["trash".to_string(), ".DS_Store".to_string()];
+        let rec = ingest_local_with_excludes(&vfs, &src, Some("resources/upnote"), "notes", &excludes)
+            .unwrap();
+        assert_eq!(rec.uri, "viking://resources/upnote");
+        let files = vfs.glob("resources/**").unwrap();
+        let mut names: Vec<String> = files
+            .iter()
+            .map(|f| f.rsplit('/').next().unwrap_or(f).to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["keep.md", "keep2.md"]);
+        let all: String = files
+            .iter()
+            .map(|f| vfs.read(f).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!all.contains("deleted") && !all.contains("junk") && !all.contains("old"));
     }
 
 }

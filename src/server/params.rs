@@ -351,6 +351,9 @@ pub struct AgentAddParams {
     /// Database URL (sqlite:// or postgres://).
     #[schemars(description = "Database URL")]
     pub db_url: Option<String>,
+    /// File/directory names to skip during directory ingest (repeatable).
+    #[schemars(description = "File or directory names to exclude (repeatable)")]
+    pub exclude: Option<Vec<String>>,
 }
 
 /// Parameters for the `openkb_list` tool.
@@ -453,6 +456,9 @@ pub struct WorkspaceParams {
     /// Database URL (sqlite:// or postgres://).
     #[schemars(description = "Database URL (sqlite:// or postgres://)")]
     pub db_url: Option<String>,
+    /// File/directory names to skip during directory ingest (repeatable).
+    #[schemars(description = "File or directory names to exclude (repeatable)")]
+    pub exclude: Option<Vec<String>>,
 }
 
 /// Parameters for the `ctx_execute` tool.

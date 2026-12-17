@@ -69,6 +69,9 @@ pub struct IngestArgs {
     /// Database URL (sqlite:// or postgres://).
     #[arg(long)]
     pub db_url: Option<String>,
+    /// File or directory name to skip during directory ingest (repeatable).
+    #[arg(long)]
+    pub exclude: Vec<String>,
 }
 
 pub async fn execute(args: &IngestArgs, json_output: bool) -> anyhow::Result<()> {
@@ -176,6 +179,7 @@ fn build_jobs(args: &IngestArgs) -> anyhow::Result<Vec<(String, IngestOptions)>>
                 table: args.table.clone(),
                 url_env: args.url_env.clone(),
                 db_url: args.db_url.clone(),
+                exclude: args.exclude.clone(),
             },
         ));
     }
@@ -205,6 +209,7 @@ mod tests {
             table: None,
             url_env: None,
             db_url: None,
+            exclude: vec![],
         }
     }
 
@@ -289,4 +294,26 @@ mod tests {
             other => panic!("expected Add, got {other:?}"),
         }
     }
+
+    #[test]
+    fn parses_repeatable_exclude_flags() {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "openkb",
+            "add",
+            "/tmp/notes",
+            "--exclude",
+            "trash",
+            "--exclude",
+            ".DS_Store",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::cli::Commands::Add(ref a) => {
+                assert_eq!(a.exclude, vec!["trash".to_string(), ".DS_Store".to_string()]);
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+    }
+
 }

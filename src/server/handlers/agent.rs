@@ -386,6 +386,7 @@ impl McpServer {
             table: p.table.clone(),
             url_env: p.url_env.clone(),
             db_url: p.db_url.clone(),
+            exclude: p.exclude.clone(),
         };
         match super::workspace::ingest_from_params(&self.state.config, &ws).await {
             Ok(record) => {
@@ -1055,6 +1056,7 @@ mod tests {
                 table: None,
                 url_env: None,
                 db_url: None,
+                exclude: None,
             })
             .await;
         let v: Value = serde_json::from_str(&out).unwrap();

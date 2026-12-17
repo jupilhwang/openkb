@@ -36,6 +36,8 @@ pub struct SourcedIngest {
     pub table: Option<String>,
     #[serde(default)]
     pub url_env: Option<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 impl SourcedIngest {
@@ -55,6 +57,7 @@ impl SourcedIngest {
             table: self.table,
             url_env: self.url_env,
             db_url: None,
+            exclude: self.exclude,
         };
         (self.source, opts)
     }

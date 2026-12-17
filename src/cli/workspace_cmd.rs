@@ -85,6 +85,9 @@ pub struct WorkspaceArgs {
     /// Database URL (sqlite:// or postgres://).
     #[arg(long)]
     pub db_url: Option<String>,
+    /// File or directory name to skip during directory ingest (repeatable).
+    #[arg(long)]
+    pub exclude: Vec<String>,
 }
 
 /// Execute the workspace subcommand.
@@ -132,6 +135,11 @@ pub fn execute_with_config(
         table: args.table.clone(),
         url_env: args.url_env.clone(),
         db_url: args.db_url.clone(),
+        exclude: if args.exclude.is_empty() {
+            None
+        } else {
+            Some(args.exclude.clone())
+        },
     };
     let rt = tokio::runtime::Runtime::new()?;
     let output = rt.block_on(execute_workspace(config, &params));
@@ -174,6 +182,7 @@ mod tests {
             table: None,
             url_env: None,
             db_url: None,
+            exclude: vec![],
         }
     }
 

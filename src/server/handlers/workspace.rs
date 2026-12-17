@@ -225,6 +225,7 @@ pub(crate) async fn ingest_from_params(
         table: params.table.clone(),
         url_env: params.url_env.clone(),
         db_url: params.db_url.clone(),
+        exclude: params.exclude.clone().unwrap_or_default(),
     };
     let record = resources::ingest(&vfs, source, &opts)
         .await
@@ -522,6 +523,7 @@ mod tests {
             table: None,
             url_env: None,
             db_url: None,
+            exclude: None,
         }
     }
 

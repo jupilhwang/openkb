@@ -374,6 +374,9 @@ async fn route(
                     table: v.get("table").and_then(|x| x.as_str()).map(String::from),
                     url_env: v.get("url_env").and_then(|x| x.as_str()).map(String::from),
                     db_url: v.get("db_url").and_then(|x| x.as_str()).map(String::from),
+                    exclude: v
+                        .get("exclude")
+                        .and_then(|x| serde_json::from_value(x.clone()).ok()),
                 };
                 let result = server.handle_workspace(params).await;
                 let is_error = result.starts_with('❌');
