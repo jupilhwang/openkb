@@ -1,6 +1,7 @@
 //! Workspace tool handlers: virtual filesystem, resources, skills, and peers.
 
 use crate::config::Config;
+use crate::context_tree::ContextTree;
 use crate::peers::{self, PeerRecord, PeerStore};
 use crate::resources::{self, IngestOptions, ResourceStore};
 use crate::skills::SkillStore;
@@ -51,6 +52,10 @@ pub async fn run_workspace(config: &Config, params: &WorkspaceParams) -> String 
             "peer_set" => peers_set(&vfs, params),
             "peer_delete" => peers_delete(&vfs, params),
             "peer_classify" => peers_classify(params),
+            // Context metadata tree
+            "context_add" => context_add(&vfs, params),
+            "context_list" | "contexts" => context_list(&vfs),
+            "context_remove" => context_remove(&vfs, params),
             other => status(
                 "❌",
                 "Error",
@@ -58,7 +63,8 @@ pub async fn run_workspace(config: &Config, params: &WorkspaceParams) -> String 
                     "invalid action: '{other}'. Use 'list', 'tree', 'read', 'write', \
                      'glob', 'grep', 'find', 'ingest', 'resources', 'watches', \
                      'cancel_watch', 'refresh', 'skills', 'skill', 'skill_search', \
-                     'peers', 'peer_get', 'peer_set', 'peer_delete', or 'peer_classify'"
+                     'peers', 'peer_get', 'peer_set', 'peer_delete', 'peer_classify', \
+                     'context_add', 'context_list', or 'context_remove'"
                 ),
             ),
         }
@@ -375,6 +381,52 @@ fn peers_classify(params: &WorkspaceParams) -> String {
     }
 }
 
+fn context_tree(vfs: &VirtualFs) -> ContextTree {
+    ContextTree::new(vfs.root().join(".meta").join("context.json"))
+}
+
+fn context_add(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let path = match require(
+        params.path.as_deref().or(params.uri.as_deref()),
+        "path",
+    ) {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    let description = match require(params.description.as_deref(), "description") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match context_tree(vfs).add(path, description) {
+        Ok(()) => status("✅", "Saved", &format!("context saved for {path}")),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn context_list(vfs: &VirtualFs) -> String {
+    match context_tree(vfs).list() {
+        Ok(entries) if entries.is_empty() => status("ℹ️", "No context", "no context entries"),
+        Ok(entries) => entries
+            .iter()
+            .map(|e| format!("{}: {}", e.path, e.description))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
+fn context_remove(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
+    let path = match require(params.path.as_deref().or(params.uri.as_deref()), "path") {
+        Ok(v) => v,
+        Err(e) => return status("❌", "Error", &e),
+    };
+    match context_tree(vfs).remove(path) {
+        Ok(true) => status("✅", "Removed", &format!("context removed for {path}")),
+        Ok(false) => status("ℹ️", "Not found", &format!("no context for {path}")),
+        Err(e) => status("❌", "Error", &e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -508,6 +560,26 @@ mod tests {
 
         let out = server.handle_workspace(params("resources")).await;
         assert!(out.contains("local file"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn workspace_context_add_list_remove() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server_with_root(dir.path());
+
+        let mut add = params("context_add");
+        add.path = Some("/docs".to_string());
+        add.description = Some("project docs".to_string());
+        let out = server.handle_workspace(add).await;
+        assert!(out.contains("✅"), "got: {out}");
+
+        let out = server.handle_workspace(params("context_list")).await;
+        assert!(out.contains("/docs: project docs"), "got: {out}");
+
+        let mut remove = params("context_remove");
+        remove.path = Some("/docs".to_string());
+        let out = server.handle_workspace(remove).await;
+        assert!(out.contains("✅"), "got: {out}");
     }
 
     #[tokio::test]

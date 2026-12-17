@@ -164,7 +164,7 @@ impl McpServer {
             .map(|(id, d)| (id.clone(), d.clone()))
             .collect();
 
-        let results = match mode {
+        let mut results = match mode {
             SearchMode::Bm25 | SearchMode::Fts => {
                 self.bm25_search_docs(query, limit, &filtered).await
             }
@@ -183,6 +183,19 @@ impl McpServer {
                 }
             }
         };
+
+        let tree = crate::context_tree::ContextTree::new(
+            self.state
+                .config
+                .vfs_root
+                .join(".meta")
+                .join("context.json"),
+        );
+        for r in &mut results {
+            if !r.path.is_empty() {
+                r.context = tree.describe(&r.path);
+            }
+        }
 
         if results.is_empty() {
             return status(
@@ -222,6 +235,7 @@ impl McpServer {
                     score: sr.score,
                     snippet: extract_query_snippet(&doc.content, query),
                     detail: None,
+                    context: None,
                 })
             })
             .take(limit)
@@ -255,6 +269,7 @@ impl McpServer {
                     score: r.score,
                     snippet: extract_query_snippet(&doc.content, query),
                     detail: Some("semantic".to_string()),
+                    context: None,
                 })
             })
             .take(limit)
@@ -423,6 +438,7 @@ fn hybrid_result_to_scored(
             "bm25={:.3} fts={:.3} sem={:.3} rerank={:.3}",
             r.bm25_score, r.fts5_score, r.semantic_score, r.rerank_score
         )),
+        context: None,
     })
 }
 
@@ -463,6 +479,7 @@ struct ScoredDocument {
     score: f64,
     snippet: String,
     detail: Option<String>,
+    context: Option<String>,
 }
 
 /// Check if a document path should be excluded.
@@ -533,6 +550,9 @@ fn format_document_results(results: &[ScoredDocument]) -> String {
         }
         if let Some(detail) = &r.detail {
             let _ = writeln!(output, "**Signals**: {detail}");
+        }
+        if let Some(context) = &r.context {
+            let _ = writeln!(output, "**Context**: {context}");
         }
         let _ = writeln!(output, "> {}", r.snippet.replace('\n', "\n> "));
         output.push('\n');
@@ -653,6 +673,18 @@ mod tests {
         seed_docs(&server).await;
         let out = server.handle_search(search_params("semantic")).await;
         assert!(out.contains("d1"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn search_results_include_context_metadata() {
+        let (dir, server) = test_server();
+        seed_docs(&server).await;
+        let tree = crate::context_tree::ContextTree::new(
+            dir.path().join("vfs/.meta/context.json"),
+        );
+        tree.add("/docs", "project documentation").unwrap();
+        let out = server.handle_search(search_params("bm25")).await;
+        assert!(out.contains("**Context**: project documentation"), "got: {out}");
     }
 
     #[tokio::test]

@@ -122,7 +122,7 @@ impl McpServer {
 
     #[tool(
         name = "workspace",
-        description = "Virtual workspace operations: VFS (list, tree, read, write, glob, grep, find), resources (ingest, resources, watches, cancel_watch, refresh), skills (skills, skill, skill_search), and peers (peers, peer_get, peer_set, peer_delete, peer_classify)."
+        description = "Virtual workspace operations: VFS (list, tree, read, write, glob, grep, find), resources (ingest, resources, watches, cancel_watch, refresh), skills (skills, skill, skill_search), peers (peers, peer_get, peer_set, peer_delete, peer_classify), and context metadata (context_add, context_list, context_remove)."
     )]
     async fn workspace(&self, #[tool(aggr)] params: WorkspaceParams) -> String {
         self.handle_workspace(params).await

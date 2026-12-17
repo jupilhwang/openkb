@@ -59,5 +59,6 @@ pub mod skills;
 pub mod peers;
 pub mod memory_search;
 pub mod query_expansion;
+pub mod context_tree;
 
 pub use envelope::{Envelope, EnvelopeKind, Origin, Payload};

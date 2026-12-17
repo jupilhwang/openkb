@@ -190,6 +190,9 @@ fn search_documents(config: &Config, args: &SearchArgs, json_output: bool) -> an
     }
     let by_id: std::collections::HashMap<&str, &Document> =
         docs.iter().map(|d| (d.id.as_str(), d)).collect();
+    let tree = crate::context_tree::ContextTree::new(
+        config.vfs_root.join(".meta").join("context.json"),
+    );
     let results: Vec<(&Document, f64)> = ranked
         .iter()
         .filter_map(|r| by_id.get(r.id.as_str()).map(|d| (*d, r.score)))
@@ -204,6 +207,7 @@ fn search_documents(config: &Config, args: &SearchArgs, json_output: bool) -> an
                     "path": d.path,
                     "score": score,
                     "snippet": snippet(&d.content, query),
+                    "context": tree.describe(&d.path),
                 })
             })
             .collect();
@@ -212,9 +216,14 @@ fn search_documents(config: &Config, args: &SearchArgs, json_output: bool) -> an
         let lines: Vec<String> = results
             .iter()
             .map(|(d, score)| {
+                let ctx = tree
+                    .describe(&d.path)
+                    .map(|c| format!(" [{c}]"))
+                    .unwrap_or_default();
                 format!(
-                    "- {} ({:.4}): {}",
+                    "- {}{} ({:.4}): {}",
                     d.path,
+                    ctx,
                     score,
                     common::preview(&snippet(&d.content, query), PREVIEW_MAX_CHARS)
                 )

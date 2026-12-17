@@ -210,6 +210,172 @@ pub fn chunk_text_default(content: &str) -> Vec<ChunkResult> {
     chunk_text(content, CHUNKER_MAX_CHARS, CHUNKER_OVERLAP_CHARS)
 }
 
+/// Default token target for structure-aware markdown chunking.
+pub const STRUCTURED_TARGET_TOKENS: usize = 900;
+
+/// Rough token estimate (~4 characters per token).
+pub fn estimate_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Boundary {
+    offset: usize,
+    score: f64,
+}
+
+/// Collect candidate split offsets with markdown boundary scores.
+///
+/// Boundaries inside fenced code blocks are excluded (code block protection).
+fn collect_boundaries(content: &str) -> Vec<Boundary> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    let mut offset = 0usize;
+    let mut prev_line = "";
+    let mut prev_was_blank = false;
+
+    for line in content.split_inclusive('\n') {
+        let line_start = offset;
+        let line_no_nl = line.trim_end_matches(['\n', '\r']);
+        let trimmed = line_no_nl.trim();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        let is_heading = !in_code && trimmed.starts_with('#');
+
+        if line_start > 0 && !in_code {
+            let score = if is_fence {
+                0.9
+            } else if is_heading {
+                if prev_was_blank { 1.0 } else { 0.95 }
+            } else if prev_was_blank {
+                0.8
+            } else {
+                let sentence_end = prev_line
+                    .trim_end()
+                    .ends_with(['.', '!', '?', ':', ';', '。', '！', '？']);
+                if sentence_end { 0.6 } else { 0.5 }
+            };
+            out.push(Boundary {
+                offset: line_start,
+                score,
+            });
+        }
+
+        if is_fence {
+            in_code = !in_code;
+        }
+        prev_was_blank = trimmed.is_empty();
+        prev_line = line_no_nl;
+        offset += line.len();
+    }
+    out.sort_by_key(|b| b.offset);
+    out
+}
+
+fn skip_leading_whitespace(content: &str, mut pos: usize) -> usize {
+    while pos < content.len() {
+        let ch = content[pos..].chars().next().expect("char boundary");
+        if ch.is_whitespace() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn hard_split_point(content: &str, start: usize, target_tokens: usize) -> usize {
+    let max_bytes = (target_tokens * 4).max(1);
+    let mut end = (start + max_bytes).min(content.len());
+    while end > start && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end >= content.len() {
+        return content.len();
+    }
+    for (idx, ch) in content[start..end].char_indices().rev() {
+        if ch.is_whitespace() {
+            let abs = start + idx;
+            if abs > start {
+                return abs;
+            }
+        }
+    }
+    end.max(start + 1)
+}
+
+/// Structure-aware chunking targeting ~900 tokens per chunk.
+///
+/// Splits at markdown boundaries scored by boundary type and distance decay
+/// from the token target. Never splits inside fenced code blocks unless a
+/// single block exceeds the target.
+pub fn chunk_text_structured(content: &str, target_tokens: usize) -> Vec<ChunkResult> {
+    let target = target_tokens.max(1);
+    if content.trim().is_empty() {
+        return vec![ChunkResult {
+            text: content.to_string(),
+            offset: 0,
+        }];
+    }
+    if estimate_tokens(content) <= target {
+        return vec![ChunkResult {
+            text: content.to_string(),
+            offset: 0,
+        }];
+    }
+
+    let boundaries = collect_boundaries(content);
+    let cap_tokens = (target as f64 * 1.35) as usize;
+    let scale = (target as f64 * 0.5).max(1.0);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+
+    while start < content.len() {
+        let chunk_start = skip_leading_whitespace(content, start);
+        if chunk_start >= content.len() {
+            break;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for b in &boundaries {
+            if b.offset <= chunk_start {
+                continue;
+            }
+            let tok = estimate_tokens(&content[chunk_start..b.offset]);
+            if tok > cap_tokens {
+                break;
+            }
+            let dist = (tok as f64 - target as f64).abs();
+            let score = b.score * (-(dist / scale).min(10.0)).exp();
+            if best.map(|(_, s)| score > s).unwrap_or(true) {
+                best = Some((b.offset, score));
+            }
+        }
+        let end = match best {
+            Some((offset, _)) => offset,
+            None => hard_split_point(content, chunk_start, target),
+        };
+        if end <= chunk_start {
+            break;
+        }
+        let text = content[chunk_start..end].trim_end().to_string();
+        if !text.is_empty() {
+            chunks.push(ChunkResult {
+                text,
+                offset: chunk_start,
+            });
+        }
+        start = end;
+    }
+
+    if chunks.is_empty() {
+        vec![ChunkResult {
+            text: content.to_string(),
+            offset: 0,
+        }]
+    } else {
+        chunks
+    }
+}
+
 /// Return the path label, defaulting to "root" when empty.
 fn path_or_root(path: &str) -> String {
     if path.is_empty() {
@@ -595,5 +761,70 @@ mod tests {
         for (i, doc) in result.iter().enumerate() {
             assert_eq!(doc.id, format!("json_{i}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod structured_tests {
+    use super::*;
+
+    #[test]
+    fn estimate_tokens_roughly_char_over_four() {
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens(&"a".repeat(400)), 100);
+    }
+
+    #[test]
+    fn short_content_single_chunk() {
+        let chunks = chunk_text_structured("# Title\n\nshort body", 900);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].offset, 0);
+    }
+
+    #[test]
+    fn empty_content_single_chunk() {
+        let chunks = chunk_text_structured("", 900);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "");
+    }
+
+    #[test]
+    fn markdown_sections_split_near_headings() {
+        let para = "word ".repeat(80);
+        let content = format!("# One\n\n{para}\n\n## Two\n\n{para}\n\n## Three\n\n{para}\n");
+        let chunks = chunk_text_structured(&content, 100);
+        assert!(chunks.len() >= 3, "got {} chunks", chunks.len());
+        for chunk in &chunks {
+            assert!(chunk.text.len() <= 100 * 4 * 2, "too long: {}", chunk.text.len());
+            assert!(content[chunk.offset..].starts_with(&chunk.text));
+        }
+        assert!(chunks.iter().any(|c| c.text.contains("## Two")));
+    }
+
+    #[test]
+    fn code_block_is_not_split() {
+        let intro = "intro text ".repeat(20);
+        let code = "```rust\nfn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n```";
+        let tail = "tail text ".repeat(30);
+        let content = format!("# Doc\n\n{intro}\n\n{code}\n\n{tail}");
+        let chunks = chunk_text_structured(&content, 45);
+        let code_chunks: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.text.contains("```rust"))
+            .collect();
+        assert_eq!(code_chunks.len(), 1);
+        assert!(code_chunks[0].text.contains("fn d() {}"));
+        assert!(code_chunks[0].text.contains("```"));
+    }
+
+    #[test]
+    fn boundaries_within_fence_are_excluded() {
+        let content = "# H\n\n```\nline one\n\nline two\n```\n\nafter";
+        let boundaries = collect_boundaries(content);
+        let fence_end = content.find("after").unwrap();
+        let boundary_offsets: Vec<usize> = boundaries.iter().map(|b| b.offset).collect();
+        assert!(boundary_offsets.contains(&fence_end));
+        let inside = content.find("line two").unwrap();
+        assert!(!boundary_offsets.contains(&inside));
     }
 }
