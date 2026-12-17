@@ -476,13 +476,16 @@ pub fn extract_snippet(content: &str, query: &str, max_len: usize) -> String {
     for term in &terms {
         let term_lower = term.to_lowercase();
         if let Some(idx) = content_lower.find(&term_lower) {
-            let start = idx.saturating_sub(max_len / 3);
-            let end = (start + max_len).min(content.len());
-            return content[start..end].to_string();
+            let start = content.floor_char_boundary(idx.saturating_sub(max_len / 3));
+            let end = content.floor_char_boundary((start + max_len).min(content.len()));
+            if start <= end {
+                return content[start..end].to_string();
+            }
         }
     }
 
-    content[..content.len().min(max_len)].to_string()
+    let end = content.floor_char_boundary(content.len().min(max_len));
+    content[..end].to_string()
 }
 
 #[cfg(test)]

@@ -122,15 +122,7 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
         conn: &rusqlite::Connection,
         documents: &[(String, String)],
     ) -> Result<Vec<(String, String)>> {
-        let mut uncached = Vec::new();
-        for (doc_id, content) in documents {
-            let truncated = truncate_content(content);
-            if self.store.is_cache_valid(conn, doc_id, &truncated)? {
-                continue;
-            }
-            uncached.push((doc_id.clone(), truncated));
-        }
-        Ok(uncached)
+        pending_documents_with_store(&self.store, conn, documents)
     }
 
     /// Embed a batch of texts with the configured embedding client.
@@ -230,13 +222,30 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
     }
 }
 
-/// Truncate content to the maximum chars for embedding.
+/// Truncate content to the maximum bytes for embedding on a UTF-8 boundary.
 fn truncate_content(content: &str) -> String {
     if content.len() <= SEMANTIC_MAX_CONTENT_CHARS {
         content.to_string()
     } else {
-        content[..SEMANTIC_MAX_CONTENT_CHARS].to_string()
+        let end = content.floor_char_boundary(SEMANTIC_MAX_CONTENT_CHARS);
+        content[..end].to_string()
     }
+}
+
+pub fn pending_documents_with_store(
+    store: &VectorStore,
+    conn: &rusqlite::Connection,
+    documents: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    let mut uncached = Vec::new();
+    for (doc_id, content) in documents {
+        let truncated = truncate_content(content);
+        if store.is_cache_valid(conn, doc_id, &truncated)? {
+            continue;
+        }
+        uncached.push((doc_id.clone(), truncated));
+    }
+    Ok(uncached)
 }
 
 #[cfg(test)]
@@ -443,4 +452,20 @@ mod tests {
         let results = search.search(&conn, "test", 5).await.expect("search");
         assert!(results.is_empty());
     }
+
+    #[test]
+    fn truncate_content_respects_utf8_boundaries() {
+        let korean = "가".repeat(2000);
+        let truncated = truncate_content(&korean);
+        assert!(truncated.len() <= SEMANTIC_MAX_CONTENT_CHARS);
+        assert!(truncated.is_char_boundary(truncated.len()));
+        assert!(!truncated.is_empty());
+        let mixed = format!("{}지{}", "a".repeat(3998), "b".repeat(10));
+        let truncated = truncate_content(&mixed);
+        assert!(truncated.len() <= SEMANTIC_MAX_CONTENT_CHARS);
+        let emoji = "😀".repeat(1500);
+        let truncated = truncate_content(&emoji);
+        assert!(truncated.len() <= SEMANTIC_MAX_CONTENT_CHARS);
+    }
+
 }

@@ -32,6 +32,9 @@ async fn main() -> anyhow::Result<()> {
         openkb::cli::Commands::Install(ref args) => {
             openkb::cli::install_cmd::execute(args)?;
         }
+        openkb::cli::Commands::Daemon(ref args) => {
+            openkb::cli::daemon_cmd::execute(args, cli.json)?;
+        }
         openkb::cli::Commands::Doctor => {
             openkb::cli::doctor_cmd::execute(cli.json).await?;
         }

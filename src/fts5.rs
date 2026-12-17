@@ -54,7 +54,7 @@ impl FTS5Search {
     pub fn init_tables(&mut self, conn: &Connection) -> Result<()> {
         // Wait on contended locks (SQLITE_BUSY) rather than relying on the
         // caller / rusqlite default — mirrors EventStore::open.
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
 
         // Metadata table

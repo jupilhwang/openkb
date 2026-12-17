@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 pub mod agent_cmd;
 pub mod common;
+pub mod daemon_cmd;
 pub mod doctor_cmd;
 pub mod formatter;
 pub mod ingest_cmd;
@@ -56,6 +57,8 @@ pub enum Commands {
     Add(ingest_cmd::IngestArgs),
     /// Install MCP config, skills, instructions, and hooks for agent clients.
     Install(install_cmd::InstallArgs),
+    /// Manage the macOS launchd HTTP MCP daemon (install/status/restart/uninstall).
+    Daemon(daemon_cmd::DaemonArgs),
     /// Health check for LLM services, index, cache, and memory counts.
     Doctor,
     /// Start the MCP server on stdio (default) or HTTP transport.

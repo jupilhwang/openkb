@@ -14,12 +14,14 @@ openkb get ~/Documents/guide.md --lines 1:80 --json
 openkb add https://example.com --site --depth 1 --max-pages 20
 openkb add --db-url sqlite:///tmp/app.db --table users
 openkb list resources --json
-openkb serve                        # MCP on stdio (default)
-openkb serve --http --daemon --port 7777   # shared HTTP daemon
-openkb serve --status
-openkb serve --stop
+openkb serve --http --daemon --port 7777   # default: shared HTTP MCP daemon
+openkb daemon install               # install/load macOS launchd com.openkb.serve (KeepAlive)
+openkb daemon status                # launchd/pidfile/port status
+openkb daemon restart
+openkb serve --http --daemon --restart / --status / --stop
+openkb serve                        # fallback: stdio MCP (single client)
 openkb install --agent claude,codex,gemini,opencode --dry-run
-openkb install --agent all
+openkb install --agent all          # installs HTTP client configs + launchd daemon
 ```
 
 ### Zero-config model services
@@ -36,9 +38,15 @@ Other env vars: `SEARCH_ROOT`, `SEARCH_DB` (default `~/.cache/openkb/index.sqlit
 
 ## Agents / LLM usage
 
+### MCP transport
+
+The default integration is a single shared HTTP MCP daemon at `http://127.0.0.1:7777/mcp` (launchd `com.openkb.serve`, KeepAlive + RunAtLoad). All clients (opencode remote, Claude Code HTTP, Codex `--url`, Gemini `httpUrl`) connect to that one process, avoiding per-directory stdio servers and concurrent indexing/SQLite contention. stdio `openkb serve` remains as a fallback only.
+
+Streamable HTTP compatibility: `POST /mcp` supports JSON-RPC single/batch requests and responses (`application/json` or `text/event-stream` per `Accept`), `Mcp-Session-Id` issuance/validation, `MCP-Protocol-Version` negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`), `GET /mcp` -> 405, `DELETE /mcp` session termination. `initialize`/`tools/list` respond immediately; indexing/embedding backfill runs only in a single background leader.
+
 ### MCP tools
 
-`openkb serve` exposes both agent-facing tools and backward-compatible tools.
+The MCP server exposes both agent-facing tools and backward-compatible tools.
 
 | Tool | Use when | Key parameters | Example |
 | --- | --- | --- | --- |
@@ -75,7 +83,8 @@ openkb install --agent claude,codex,gemini,opencode
 Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost only). JSON over POST unless noted:
 
 - `GET /health`
-- `POST /mcp` — JSON-RPC 2.0 (streamable HTTP style; `initialize`, `tools/list`, `tools/call`)
+- `POST /mcp` — Streamable HTTP MCP (JSON-RPC 2.0: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`; batched; JSON or SSE)
+- `GET /mcp` — 405 Method Not Allowed (no server-initiated stream); `DELETE /mcp` — terminate `Mcp-Session-Id`
 - `POST /openkb/search`, `/openkb/query`, `/openkb/get`, `/openkb/add`, `/openkb/list`, `/openkb/memory`
 - Aliases: `POST /query`, `POST /get`
 - Legacy/REST: `POST /search`, `POST /memory/search`, `POST /resources/add`
@@ -83,9 +92,9 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 ### Skills, hooks, and client installers
 
 - `skills/openkb/SKILL.md` — agent skill (triggers, workflow, tool table, CLI examples, memory rules); `references/mcp-setup.md` — per-client MCP setup.
-- `integrations/claude/` — Claude Code plugin (`.claude-plugin/plugin.json`, `.mcp.json`, skill, `/openkb-*` commands, SessionStart/PreCompact/SessionEnd hooks).
+- `integrations/claude/` — Claude Code plugin (`.claude-plugin/plugin.json`, HTTP `.mcp.json`, skill, `/openkb-*` commands, SessionStart/PreCompact/SessionEnd hooks).
 - `integrations/codex/`, `integrations/gemini/` (incl. Gemini extension), `integrations/opencode/`.
-- `openkb install --agent all [--dry-run]` merges configs with backups and is idempotent.
+- `openkb install --agent all [--dry-run]` merges HTTP remote MCP configs with backups, updates skills/hooks, and installs the launchd daemon (plist at `~/Library/LaunchAgents/com.openkb.serve.plist`). `openkb daemon install|status|restart|uninstall` manages it directly.
 
 ## Resources: documents, crawling, and remote DBs
 

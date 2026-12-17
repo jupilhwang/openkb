@@ -1,6 +1,5 @@
 [mcp_servers.openkb]
-command = "openkb"
-args = ["serve"]
-# Or use the shared HTTP daemon:
-# command = "/bin/sh"
-# args = ["-c", "openkb serve --http --daemon --port 7777 && sleep 3600"]
+url = "http://127.0.0.1:7777/mcp"
+# stdio fallback only:
+# command = "openkb"
+# args = ["serve"]

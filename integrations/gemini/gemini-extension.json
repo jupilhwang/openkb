@@ -5,8 +5,7 @@
   "contextFileName": "GEMINI.md",
   "mcpServers": {
     "openkb": {
-      "command": "openkb",
-      "args": ["serve"]
+      "httpUrl": "http://127.0.0.1:7777/mcp"
     }
   }
 }

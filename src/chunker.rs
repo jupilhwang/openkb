@@ -85,7 +85,16 @@ fn hard_split(text: &str, max_chars: usize, base: usize) -> Vec<Section> {
     let mut sections = Vec::new();
     let mut i = 0;
     while i < text.len() {
-        let end = (i + max_chars).min(text.len());
+        let mut end = (i + max_chars).min(text.len());
+        while end > i && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == i {
+            end = text.floor_char_boundary((i + max_chars + 4).min(text.len())).max(i + 1);
+            while end > i && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+        }
         let chunk = &text[i..end];
         if !chunk.trim().is_empty() {
             sections.push((base + i, chunk.to_string()));

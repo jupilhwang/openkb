@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use serde_json::{json, Value};
 
+use crate::cli::daemon_cmd::install_launchd_agent;
+use crate::config::Config;
+
 const SKILL_MD: &str = include_str!("../../skills/openkb/SKILL.md");
 const MCP_SETUP_MD: &str = include_str!("../../skills/openkb/references/mcp-setup.md");
 const CLAUDE_INSTRUCTIONS: &str = include_str!("../../integrations/claude/instructions/openkb.md");
@@ -37,6 +40,15 @@ pub struct InstallArgs {
     /// Path to the openkb binary to reference in client configs.
     #[arg(long)]
     pub openkb_bin: Option<String>,
+    /// URL advertised to clients for the HTTP MCP daemon.
+    #[arg(long, default_value = "http://127.0.0.1:7777/mcp")]
+    pub mcp_url: String,
+    /// HTTP port for the launchd daemon plist.
+    #[arg(long, default_value_t = 7777)]
+    pub daemon_port: u16,
+    /// Do not install the launchd HTTP daemon.
+    #[arg(long)]
+    pub no_daemon: bool,
     /// Override home directory (testing).
     #[arg(long, hide = true)]
     pub home: Option<PathBuf>,
@@ -45,6 +57,7 @@ pub struct InstallArgs {
 struct Installer {
     home: PathBuf,
     bin: String,
+    mcp_url: String,
     dry_run: bool,
     actions: Vec<String>,
 }
@@ -134,7 +147,7 @@ impl Installer {
         self.write_file(path, &content, false)
     }
 
-    fn merge_mcp_json(&mut self, path: &Path) -> anyhow::Result<()> {
+    fn merge_mcp_server_json(&mut self, path: &Path, entry: Value) -> anyhow::Result<()> {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
         let mut value: Value = if existing.trim().is_empty() {
             json!({})
@@ -151,7 +164,6 @@ impl Installer {
         if !servers.is_object() {
             *servers = json!({});
         }
-        let entry = json!({"command": self.bin, "args": ["serve"]});
         if servers.get("openkb") == Some(&entry) {
             self.actions.push(format!("unchanged {}", path.display()));
             return Ok(());
@@ -165,42 +177,86 @@ impl Installer {
         self.write_file(path, &text, false)
     }
 
-    fn merge_opencode_jsonc(&mut self, path: &Path) -> anyhow::Result<()> {
+    fn upsert_opencode_remote(&mut self, path: &Path) -> anyhow::Result<()> {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
-        let entry = format!(
-            "\n    \"openkb\": {{\n      \"type\": \"local\",\n      \"command\": [\"{}\", \"serve\"],\n      \"enabled\": true,\n      \"timeout\": 15000\n    }},",
-            self.bin.replace('\\', "\\\\").replace('"', "\\\"")
+        let escaped_url = self.mcp_url.replace('\\', "\\\\").replace('"', "\\\"");
+        let object = format!(
+            "{{\n      \"type\": \"remote\",\n      \"url\": \"{escaped_url}\",\n      \"enabled\": true,\n      \"timeout\": 15000\n    }}"
         );
-        if existing.contains("\"openkb\"") {
-            self.actions.push(format!("unchanged {}", path.display()));
-            return Ok(());
-        }
         let content = if existing.trim().is_empty() {
-            format!(
-                "{{\n  \"mcp\": {{{}\n  }}\n}}\n",
-                entry
-            )
+            format!("{{\n  \"mcp\": {{\n    \"openkb\": {object}\n  }}\n}}\n")
+        } else if let Some((start, end)) = find_opencode_openkb_span(&existing) {
+            let mut out = String::with_capacity(existing.len() + object.len());
+            out.push_str(&existing[..start]);
+            out.push_str(&object);
+            out.push_str(&existing[end..]);
+            out
         } else if let Some(idx) = existing.find("\"mcp\"") {
             let rest = &existing[idx..];
-            let brace = rest.find('{').ok_or_else(|| {
-                anyhow::anyhow!("opencode.json has malformed mcp section")
-            })? + idx + 1;
-            let mut content = String::with_capacity(existing.len() + entry.len());
-            content.push_str(&existing[..brace]);
-            content.push_str(&entry);
-            content.push_str(&existing[brace..]);
-            content
+            let brace = rest
+                .find('{')
+                .ok_or_else(|| anyhow::anyhow!("opencode.json has malformed mcp section"))?
+                + idx
+                + 1;
+            let entry = format!(
+                "\n    \"openkb\": {object},"
+            );
+            let mut out = String::with_capacity(existing.len() + entry.len());
+            out.push_str(&existing[..brace]);
+            out.push_str(&entry);
+            out.push_str(&existing[brace..]);
+            out
         } else {
             let trimmed = existing.trim_end();
             let without_brace = trimmed.strip_suffix('}').unwrap_or(trimmed);
-            format!("{without_brace},\n  \"mcp\": {{{}\n  }}\n}}\n", entry)
+            format!(
+                "{without_brace},\n  \"mcp\": {{\n    \"openkb\": {object}\n  }}\n}}\n"
+            )
         };
+        self.write_file(path, &content, false)
+    }
+
+    fn upsert_codex_http(&mut self, path: &Path) -> anyhow::Result<()> {
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let url = self.mcp_url.replace('\\', "\\\\").replace('"', "\\\"");
+        let block = format!("[mcp_servers.openkb]\nurl = \"{url}\"");
+        let mut kept: Vec<&str> = Vec::new();
+        let mut skipping = false;
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed == "[mcp_servers.openkb]" {
+                skipping = true;
+                continue;
+            }
+            if skipping {
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    skipping = false;
+                } else {
+                    continue;
+                }
+            }
+            kept.push(line);
+        }
+        while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            kept.pop();
+        }
+        let mut content = kept.join("\n");
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(&block);
+        content.push('\n');
         self.write_file(path, &content, false)
     }
 
     fn install_claude(&mut self) -> anyhow::Result<()> {
         let base = self.home.join(".claude");
-        self.merge_mcp_json(&base.join("settings.json"))?;
+        let entry = json!({"type": "http", "url": self.mcp_url});
+        self.merge_mcp_server_json(&base.join("settings.json"), entry.clone())?;
+        let legacy_claude_json = self.home.join(".claude.json");
+        if legacy_claude_json.exists() {
+            self.merge_mcp_server_json(&legacy_claude_json, entry.clone())?;
+        }
         self.append_marked(&base.join("CLAUDE.md"), CLAUDE_INSTRUCTIONS)?;
         self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
         self.write_file(
@@ -210,10 +266,9 @@ impl Installer {
         )?;
         let plugin = base.join("plugins/openkb");
         self.write_file(&plugin.join(".claude-plugin/plugin.json"), CLAUDE_PLUGIN_JSON, false)?;
-        let mcp_json = format!(
-            "{{\n  \"mcpServers\": {{\n    \"openkb\": {{\n      \"command\": \"{}\",\n      \"args\": [\"serve\"]\n    }}\n  }}\n}}\n",
-            self.bin.replace('\\', "\\\\").replace('"', "\\\"")
-        );
+        let mcp_json = serde_json::to_string_pretty(&json!({
+            "mcpServers": {"openkb": {"type": "http", "url": self.mcp_url}}
+        }))? + "\n";
         self.write_file(&plugin.join(".mcp.json"), &mcp_json, false)?;
         self.write_file(&plugin.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
         self.write_file(&plugin.join("commands/openkb-search.md"), CLAUDE_CMD_SEARCH, false)?;
@@ -236,11 +291,7 @@ impl Installer {
 
     fn install_codex(&mut self) -> anyhow::Result<()> {
         let base = self.home.join(".codex");
-        let block = format!(
-            "[mcp_servers.openkb]\ncommand = \"{}\"\nargs = [\"serve\"]",
-            self.bin.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        self.append_block(&base.join("config.toml"), "[mcp_servers.openkb]", &block)?;
+        self.upsert_codex_http(&base.join("config.toml"))?;
         self.append_marked(&base.join("AGENTS.md"), CODEX_AGENTS_MD)?;
         self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
         Ok(())
@@ -248,15 +299,19 @@ impl Installer {
 
     fn install_gemini(&mut self) -> anyhow::Result<()> {
         let base = self.home.join(".gemini");
-        self.merge_mcp_json(&base.join("settings.json"))?;
-        self.merge_mcp_json(&base.join("config/mcp_config.json"))?;
+        let entry = json!({"httpUrl": self.mcp_url});
+        self.merge_mcp_server_json(&base.join("settings.json"), entry.clone())?;
+        self.merge_mcp_server_json(&base.join("config/mcp_config.json"), entry)?;
         self.append_marked(&base.join("GEMINI.md"), GEMINI_MD)?;
         self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
         let ext = base.join("extensions/openkb");
-        let ext_json = format!(
-            "{{\n  \"name\": \"openkb\",\n  \"version\": \"0.1.0\",\n  \"description\": \"Local knowledge and memory engine MCP server + skill for Gemini CLI\",\n  \"contextFileName\": \"GEMINI.md\",\n  \"mcpServers\": {{\n    \"openkb\": {{\n      \"command\": \"{}\",\n      \"args\": [\"serve\"]\n    }}\n  }}\n}}\n",
-            self.bin.replace('\\', "\\\\").replace('"', "\\\"")
-        );
+        let ext_json = serde_json::to_string_pretty(&json!({
+            "name": "openkb",
+            "version": "0.1.0",
+            "description": "Local knowledge and memory engine MCP server + skill for Gemini CLI",
+            "contextFileName": "GEMINI.md",
+            "mcpServers": {"openkb": {"httpUrl": self.mcp_url}}
+        }))? + "\n";
         let _ = GEMINI_EXT_JSON;
         self.write_file(&ext.join("gemini-extension.json"), &ext_json, false)?;
         self.write_file(&ext.join("GEMINI.md"), GEMINI_MD, false)?;
@@ -268,7 +323,7 @@ impl Installer {
 
     fn install_opencode(&mut self) -> anyhow::Result<()> {
         let base = self.home.join(".config/opencode");
-        self.merge_opencode_jsonc(&base.join("opencode.json"))?;
+        self.upsert_opencode_remote(&base.join("opencode.json"))?;
         self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
         self.write_file(
             &base.join("skills/openkb/references/mcp-setup.md"),
@@ -277,6 +332,80 @@ impl Installer {
         )?;
         Ok(())
     }
+}
+
+fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_opencode_openkb_span(text: &str) -> Option<(usize, usize)> {
+    let key = "\"openkb\"";
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(key) {
+        let key_start = search_from + rel;
+        let mut i = key_start + key.len();
+        let bytes = text.as_bytes();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'{' {
+                let close = find_matching_brace(text, i)?;
+                return Some((i, close + 1));
+            }
+        }
+        search_from = key_start + key.len();
+    }
+    None
 }
 
 pub fn execute(args: &InstallArgs) -> anyhow::Result<()> {
@@ -320,9 +449,11 @@ pub fn execute(args: &InstallArgs) -> anyhow::Result<()> {
         }
     }
 
+    let cache_dir = Config::from_env().cache_dir;
     let mut installer = Installer {
-        home,
-        bin,
+        home: home.clone(),
+        bin: bin.clone(),
+        mcp_url: args.mcp_url.clone(),
         dry_run: args.dry_run,
         actions: Vec::new(),
     };
@@ -335,8 +466,21 @@ pub fn execute(args: &InstallArgs) -> anyhow::Result<()> {
             _ => {}
         }
     }
+    let mut all_actions = installer.actions.clone();
+    if !args.no_daemon {
+        let register = args.home.is_none() && cfg!(target_os = "macos");
+        let daemon_actions = install_launchd_agent(
+            &home,
+            &bin,
+            args.daemon_port,
+            &cache_dir,
+            args.dry_run,
+            register,
+        )?;
+        all_actions.extend(daemon_actions);
+    }
     let prefix = if args.dry_run { "[dry-run] " } else { "" };
-    for action in &installer.actions {
+    for action in &all_actions {
         println!("{prefix}{action}");
     }
     println!(
@@ -357,6 +501,9 @@ mod tests {
             dry_run,
             openkb_bin: Some("/opt/test/bin/openkb".to_string()),
             home: Some(home.to_path_buf()),
+            mcp_url: "http://127.0.0.1:7777/mcp".to_string(),
+            daemon_port: 7777,
+            no_daemon: false,
         }
     }
 
@@ -380,7 +527,11 @@ mod tests {
             &std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(claude_settings["mcpServers"]["openkb"]["command"], "/opt/test/bin/openkb");
+        assert_eq!(claude_settings["mcpServers"]["openkb"]["type"], "http");
+        assert_eq!(
+            claude_settings["mcpServers"]["openkb"]["url"],
+            "http://127.0.0.1:7777/mcp"
+        );
         assert!(std::fs::read_to_string(&claude_md).unwrap().contains("<!-- openkb:start -->"));
         assert!(home.path().join(".claude/skills/openkb/SKILL.md").exists());
         assert!(home.path().join(".claude/plugins/openkb/hooks/hooks.json").exists());
@@ -397,7 +548,8 @@ mod tests {
 
         let codex = std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
         assert!(codex.contains("[mcp_servers.openkb]"));
-        assert!(codex.contains("/opt/test/bin/openkb"));
+        assert!(codex.contains("url = \"http://127.0.0.1:7777/mcp\""));
+        assert!(!codex.contains("command = "));
         assert!(home.path().join(".codex/AGENTS.md").exists());
         assert!(home.path().join(".codex/skills/openkb/SKILL.md").exists());
 
@@ -405,7 +557,10 @@ mod tests {
             &std::fs::read_to_string(home.path().join(".gemini/settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(gemini["mcpServers"]["openkb"]["args"][0], "serve");
+        assert_eq!(
+            gemini["mcpServers"]["openkb"]["httpUrl"],
+            "http://127.0.0.1:7777/mcp"
+        );
         assert!(home.path().join(".gemini/GEMINI.md").exists());
         assert!(home.path().join(".gemini/extensions/openkb/gemini-extension.json").exists());
         assert!(home.path().join(".gemini/skills/openkb/SKILL.md").exists());
@@ -414,7 +569,8 @@ mod tests {
         assert!(oc.contains("\"openviking\""));
         assert!(oc.contains("\"openkb\""));
         assert!(oc.contains("// keep comment"));
-        assert!(oc.contains("\"/opt/test/bin/openkb\", \"serve\""));
+        assert!(oc.contains("\"type\": \"remote\""));
+        assert!(oc.contains("\"url\": \"http://127.0.0.1:7777/mcp\""));
         assert!(home.path().join(".config/opencode/skills/openkb/SKILL.md").exists());
 
         let before = std::fs::read_to_string(&opencode).unwrap();
@@ -434,6 +590,10 @@ mod tests {
         assert!(!home.path().join(".codex/config.toml").exists());
         assert!(!home.path().join(".gemini/settings.json").exists());
         assert!(!home.path().join(".config/opencode/opencode.json").exists());
+        assert!(!home
+            .path()
+            .join("Library/LaunchAgents/com.openkb.serve.plist")
+            .exists());
     }
 
     #[test]
@@ -455,4 +615,34 @@ mod tests {
             other => panic!("expected Install, got {other:?}"),
         }
     }
+
+    #[test]
+    fn claude_json_and_opencode_preserve_existing_values() {
+        let home = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            r#"{"firstStartTime":"2026-01-01","mcpServers":{"other":{"command":"x"}}}"#,
+        )
+        .unwrap();
+        let oc = home.path().join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(oc.parent().unwrap()).unwrap();
+        std::fs::write(
+            &oc,
+            "{\n  \"mcp\": {\n    \"openkb\": {\n      \"type\": \"local\",\n      \"command\": [\"openkb\", \"serve\"],\n      \"enabled\": true,\n      \"timeout\": 15000\n    },\n  },\n  // keep\n  \"model\": \"m\"\n}\n",
+        )
+        .unwrap();
+        execute(&args(home.path(), "claude,opencode", false)).unwrap();
+        let cj: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.path().join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(cj["firstStartTime"], "2026-01-01");
+        assert_eq!(cj["mcpServers"]["other"]["command"], "x");
+        assert_eq!(cj["mcpServers"]["openkb"]["type"], "http");
+        let oc_text = std::fs::read_to_string(&oc).unwrap();
+        assert!(oc_text.contains("// keep"));
+        assert!(oc_text.contains("\"type\": \"remote\""));
+        assert!(!oc_text.contains("\"type\": \"local\""));
+        assert!(oc_text.contains("\"timeout\": 15000"));
+    }
+
 }

@@ -30,6 +30,19 @@ Use `openkb` whenever an answer depends on **stored knowledge** rather than the 
 3. Answer using the fetched content and cite `path`/`uri`/`label`.
 4. If you learn something durable (decision, preference, error pattern), call `openkb_memory` `remember` with clear `label`, `description`, `content`, `tags`.
 
+## Connecting (HTTP daemon default)
+
+openkb runs as a single shared local HTTP MCP daemon: `http://127.0.0.1:7777/mcp` (macOS launchd service `com.openkb.serve`, KeepAlive). stdio `openkb serve` is a fallback only.
+
+```bash
+openkb daemon install      # install/load launchd service
+openkb daemon status       # launchd + pidfile + port
+openkb daemon restart
+openkb serve --http --daemon --status / --stop / --restart
+```
+
+Client configs: opencode `{"type":"remote","url":"http://127.0.0.1:7777/mcp"}`; Claude Code `{"type":"http","url":"http://127.0.0.1:7777/mcp"}`; Codex `[mcp_servers.openkb] url = "http://127.0.0.1:7777/mcp"`; Gemini `{"httpUrl":"http://127.0.0.1:7777/mcp"}`. The streamable `/mcp` endpoint supports `Accept: application/json, text/event-stream`, SSE, `Mcp-Session-Id`, and protocol versions `2024-11-05`/`2025-03-26`/`2025-06-18`.
+
 ## MCP tools
 
 | Tool | Purpose | Example arguments |
@@ -57,6 +70,7 @@ openkb memory recall --trigger session_start
 openkb memory set --label ErrorPattern_x --content "..." --tags '["error-pattern"]'
 openkb doctor --json
 openkb serve --http --daemon --port 7777
+openkb daemon status
 ```
 
 ## Memory write rules

@@ -3,8 +3,11 @@
 //! Contains startup sequence functions for creating AppState
 //! and seeding default memory blocks.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::error::OpenkbError;
@@ -98,7 +101,7 @@ pub fn open_doc_db(db_path: &Path, embedding_model: &str) -> Option<rusqlite::Co
         let _ = std::fs::create_dir_all(parent);
     }
     let conn = rusqlite::Connection::open(db_path).ok()?;
-    if let Err(e) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+    if let Err(e) = conn.busy_timeout(std::time::Duration::from_secs(30)) {
         eprintln!("[openkb] doc db busy_timeout failed: {e}");
         return None;
     }
@@ -112,83 +115,207 @@ pub fn open_doc_db(db_path: &Path, embedding_model: &str) -> Option<rusqlite::Co
         eprintln!("[openkb] vector table init failed: {e}");
         return None;
     }
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(30));
     Some(conn)
 }
 
-/// Perform boot-time document indexing and BM25 index construction.
-///
-/// This function is designed to be called from a background task (`tokio::spawn`).
-/// It indexes all documents under `search_root`, stores them in `AppState.documents`,
-/// builds the BM25 index, and sets the readiness flags.
-///
-/// Used by tests to validate the indexing logic. The actual boot wiring
-/// is in `main.rs` (inlined in the `tokio::spawn` block).
-/// Perform boot-time document indexing and BM25 + FTS5 index construction.
-pub async fn boot_index(state: Arc<AppState>) {
-    let search_root = state.config.search_root.clone();
-    let search_root_display = search_root.display().to_string();
-    let start = std::time::Instant::now();
+/// Exclusive file lock guard for background index/embedding backfill.
+pub struct BackfillLeader {
+    _file: std::fs::File,
+}
 
-    // Run file indexing (blocking I/O) on a blocking thread
-    let mut docs = tokio::task::spawn_blocking(move || {
-        crate::indexer::FileIndexer::new(search_root).index()
-    })
-    .await
-    .unwrap_or_default();
-    for vfs_doc in crate::indexer::index_vfs_resources(&state.config.vfs_root) {
-        if let Some(existing) = docs.iter_mut().find(|d| d.id == vfs_doc.id) {
-            *existing = vfs_doc;
-        } else {
-            docs.push(vfs_doc);
-        }
+pub fn try_acquire_backfill_leader(cache_dir: &Path) -> Option<BackfillLeader> {
+    std::fs::create_dir_all(cache_dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(cache_dir.join("backfill.lock"))
+        .ok()?;
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Some(BackfillLeader { _file: file })
+    } else {
+        None
     }
+}
 
-    let doc_count = docs.len();
-
-    // Store documents and build BM25 index
-    {
-        let mut doc_map = state.documents.lock().await;
-        let mut bm25 = state.bm25_index.lock().await;
-
-        for doc in &docs {
-            doc_map.insert(doc.id.clone(), doc.clone());
-            let tokens = crate::tokenizer::tokenize(&doc.content);
-            bm25.add_document(&doc.id, &tokens);
-        }
-    }
-
-    // Populate FTS5 when a document DB is available
-    if let Some(db) = &state.doc_db {
-        let conn = db.lock().await;
-        if let Ok(fts) = crate::fts5::FTS5Search::new("") {
-            for doc in &docs {
-                if let Err(e) = fts.upsert(
-                    &conn,
-                    &doc.id,
-                    &doc.content,
-                    &doc.path,
-                    doc.modified_at,
-                    &doc.content_type,
-                ) {
-                    eprintln!("[openkb] FTS5 upsert failed for {}: {e}", doc.id);
+fn fts_backfill_blocking(conn: &rusqlite::Connection, docs: &[crate::types::Document]) {
+    let Ok(fts) = crate::fts5::FTS5Search::new("") else {
+        return;
+    };
+    let mut failed = 0usize;
+    for doc in docs {
+        let mut ok = false;
+        for attempt in 0..3 {
+            match fts.upsert(
+                conn,
+                &doc.id,
+                &doc.content,
+                &doc.path,
+                doc.modified_at,
+                &doc.content_type,
+            ) {
+                Ok(()) => {
+                    ok = true;
                     break;
+                }
+                Err(e) => {
+                    if attempt == 2 {
+                        eprintln!("[openkb] FTS5 upsert failed for {}: {e}", doc.id);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
                 }
             }
         }
+        if !ok {
+            failed += 1;
+            if failed >= 3 {
+                eprintln!("[openkb] FTS5 backfill stopped after 3 failures");
+                break;
+            }
+        }
     }
+}
 
-    // Signal readiness
-    state
-        .indexing_complete
-        .store(true, std::sync::atomic::Ordering::Release);
-    state
-        .bm25_ready
-        .store(true, std::sync::atomic::Ordering::Release);
+async fn boot_index_core(state: Arc<AppState>, write_fts: bool) -> usize {
+    let search_root = state.config.search_root.clone();
+    let vfs_root = state.config.vfs_root.clone();
+    let db = state.doc_db.clone();
+    let start = Instant::now();
+    let search_root_display = search_root.display().to_string();
 
+    let result = tokio::task::spawn_blocking(move || {
+        let mut docs = crate::indexer::FileIndexer::new(search_root).index();
+        for vfs_doc in crate::indexer::index_vfs_resources(&vfs_root) {
+            if let Some(existing) = docs.iter_mut().find(|d| d.id == vfs_doc.id) {
+                *existing = vfs_doc;
+            } else {
+                docs.push(vfs_doc);
+            }
+        }
+        if write_fts {
+            if let Some(db) = db {
+                let conn = db.blocking_lock();
+                fts_backfill_blocking(&conn, &docs);
+            }
+        }
+        let mut doc_map = HashMap::new();
+        let mut bm25 = crate::bm25::BM25Search::new();
+        for doc in &docs {
+            let tokens = crate::tokenizer::tokenize(&doc.content);
+            bm25.add_document(&doc.id, &tokens);
+            doc_map.insert(doc.id.clone(), doc.clone());
+        }
+        (doc_map, bm25, docs.len())
+    })
+    .await
+    .unwrap_or_else(|_| (HashMap::new(), crate::bm25::BM25Search::new(), 0));
+
+    let (doc_map, bm25, doc_count) = result;
+    *state.documents.lock().await = doc_map;
+    *state.bm25_index.lock().await = bm25;
+    state.indexing_complete.store(true, Ordering::Release);
+    state.bm25_ready.store(true, Ordering::Release);
     eprintln!(
         "[openkb] Indexed {doc_count} documents from {search_root_display} in {:?}",
         start.elapsed()
     );
+    doc_count
+}
+
+/// Perform boot-time document indexing and BM25 + FTS5 index construction.
+pub async fn boot_index(state: Arc<AppState>) {
+    let leader = try_acquire_backfill_leader(&state.config.cache_dir);
+    boot_index_core(state, leader.is_some()).await;
+}
+
+/// Load indexed documents from the document DB into memory (shared daemon index).
+pub async fn load_docs_from_db(state: Arc<AppState>) -> bool {
+    let Some(db) = state.doc_db.clone() else {
+        return false;
+    };
+    let vfs_root = state.config.vfs_root.clone();
+    let start = Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut docs: Vec<crate::types::Document> = {
+            let conn = db.blocking_lock();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, content, path, indexed_at, modified_at, content_type FROM documents",
+            ) else {
+                return None;
+            };
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(crate::types::Document {
+                        id: row.get(0)?,
+                        content: row.get(1)?,
+                        path: row.get(2)?,
+                        indexed_at: row.get(3)?,
+                        modified_at: row.get(4)?,
+                        content_type: row.get(5)?,
+                        freshness_bucket: String::new(),
+                        retention_signal: String::new(),
+                        parent_id: None,
+                    })
+                })
+                .ok()?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        if docs.is_empty() {
+            return None;
+        }
+        for vfs_doc in crate::indexer::index_vfs_resources(&vfs_root) {
+            if let Some(existing) = docs.iter_mut().find(|d| d.id == vfs_doc.id) {
+                *existing = vfs_doc;
+            } else {
+                docs.push(vfs_doc);
+            }
+        }
+        let mut doc_map = HashMap::new();
+        let mut bm25 = crate::bm25::BM25Search::new();
+        for doc in &docs {
+            let tokens = crate::tokenizer::tokenize(&doc.content);
+            bm25.add_document(&doc.id, &tokens);
+            doc_map.insert(doc.id.clone(), doc.clone());
+        }
+        Some((doc_map, bm25, docs.len()))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((doc_map, bm25, count)) = result else {
+        return false;
+    };
+    *state.documents.lock().await = doc_map;
+    *state.bm25_index.lock().await = bm25;
+    state.indexing_complete.store(true, Ordering::Release);
+    state.bm25_ready.store(true, Ordering::Release);
+    eprintln!(
+        "[openkb] Loaded {count} documents from index db in {:?}",
+        start.elapsed()
+    );
+    true
+}
+
+/// Background index/embedding backfill: only one leader process performs writes.
+pub async fn background_backfill(state: Arc<AppState>, prefer_db: bool) {
+    let leader = try_acquire_backfill_leader(&state.config.cache_dir);
+    if leader.is_some() {
+        if prefer_db {
+            if !load_docs_from_db(state.clone()).await {
+                boot_index_core(state.clone(), true).await;
+            }
+            let _ = sync_vfs_index(&state.config).await;
+        } else {
+            boot_index_core(state.clone(), true).await;
+        }
+        index_embeddings(state).await;
+    } else if !load_docs_from_db(state.clone()).await {
+        boot_index_core(state.clone(), false).await;
+    }
 }
 
 /// Sync VFS resource documents into the FTS5/vector index (best-effort embeddings).
@@ -197,17 +324,7 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
     let Some(conn) = open_doc_db(&config.db_path, &config.embedding_model) else {
         return Ok(0);
     };
-    let fts = crate::fts5::FTS5Search::new("")?;
-    for doc in &docs {
-        fts.upsert(
-            &conn,
-            &doc.id,
-            &doc.content,
-            &doc.path,
-            doc.modified_at,
-            &doc.content_type,
-        )?;
-    }
+    fts_backfill_blocking(&conn, &docs);
     let key = crate::config::resolve_api_key(&config.embedding_base_url);
     let client = crate::semantic::OllamaEmbeddingClient::new(
         &config.embedding_base_url,
@@ -258,31 +375,51 @@ pub async fn index_embeddings(state: Arc<AppState>) {
     };
     let docs: Vec<(String, String)> = {
         let map = state.documents.lock().await;
-        map.values().map(|d| (d.id.clone(), d.content.clone())).collect()
+        map.values()
+            .map(|d| (d.id.clone(), d.content.clone()))
+            .collect()
     };
     if docs.is_empty() {
         return;
     }
+    let model = state.config.embedding_model.clone();
     let key = crate::config::resolve_api_key(&state.config.embedding_base_url);
     let client = crate::semantic::OllamaEmbeddingClient::new(
         &state.config.embedding_base_url,
-        &state.config.embedding_model,
+        &model,
     )
     .with_api_key(key);
-    let store = crate::vector_store::VectorStore::new(&state.config.embedding_model);
+    let store = crate::vector_store::VectorStore::new(&model);
     let semantic = crate::semantic::SemanticSearch::new(client, store);
     let pending = {
-        let conn = db.lock().await;
-        match semantic.pending_documents(&conn, &docs) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("[openkb] Embedding cache check failed: {e}");
-                return;
-            }
-        }
+        let db = db.clone();
+        let docs = docs.clone();
+        let store = crate::vector_store::VectorStore::new(&model);
+        tokio::task::spawn_blocking(move || {
+            let conn = db.blocking_lock();
+            crate::semantic::pending_documents_with_store(&store, &conn, &docs).ok()
+        })
+        .await
+        .ok()
+        .flatten()
     };
-    let mut indexed = 0;
+    let Some(pending) = pending else {
+        eprintln!("[openkb] Embedding cache check failed");
+        return;
+    };
+    let budget_secs = std::env::var("OPENKB_EMBED_BACKFILL_BUDGET_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60);
+    let started = Instant::now();
+    let mut indexed = 0usize;
     for chunk in pending.chunks(crate::types::SEMANTIC_BATCH_SIZE) {
+        if started.elapsed() >= Duration::from_secs(budget_secs) {
+            eprintln!(
+                "[openkb] embedding backfill paused at time budget ({budget_secs}s, {indexed} embedded)"
+            );
+            return;
+        }
         let texts: Vec<String> = chunk.iter().map(|(_, c)| c.clone()).collect();
         let embeddings = match semantic.embed_batch(texts).await {
             Ok(e) => e,
@@ -300,12 +437,23 @@ pub async fn index_embeddings(state: Arc<AppState>) {
         if items.is_empty() {
             continue;
         }
-        let conn = db.lock().await;
-        if let Err(e) = semantic.store_batch(&conn, &items) {
-            eprintln!("[openkb] Embedding store failed: {e}");
-            return;
+        let db = db.clone();
+        let model = model.clone();
+        let items_for_store = items.clone();
+        let store_result = tokio::task::spawn_blocking(move || {
+            let store = crate::vector_store::VectorStore::new(&model);
+            let conn = db.blocking_lock();
+            store.store_batch(&conn, &items_for_store)
+        })
+        .await;
+        match store_result {
+            Ok(Ok(())) => indexed += items.len(),
+            Ok(Err(e)) => {
+                eprintln!("[openkb] Embedding store failed: {e}");
+                return;
+            }
+            Err(_) => return,
         }
-        indexed += items.len();
     }
     eprintln!("[openkb] Embedded {indexed} documents");
 }
@@ -417,6 +565,53 @@ mod tests {
         let fts = crate::fts5::FTS5Search::new("").unwrap();
         let results = fts.search(&conn, "unique_term", 5).unwrap();
         assert!(!results.is_empty(), "fts results empty");
+    }
+
+
+    #[test]
+    fn backfill_leader_is_exclusive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = try_acquire_backfill_leader(dir.path());
+        assert!(first.is_some());
+        let second = try_acquire_backfill_leader(dir.path());
+        assert!(second.is_none());
+        drop(first);
+        let third = try_acquire_backfill_leader(dir.path());
+        assert!(third.is_some());
+    }
+
+    #[tokio::test]
+    async fn load_docs_from_db_hydrates_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = test_config(dir.path());
+        let conn = open_doc_db(&config.db_path, &config.embedding_model).unwrap();
+        let fts = crate::fts5::FTS5Search::new("").unwrap();
+        fts.upsert(&conn, "dbdoc", "database hydrated content", "/tmp/x.md", 0, "prose")
+            .unwrap();
+        drop(conn);
+        let state = Arc::new(
+            AppState::new(config.clone(), MemoryBlockStore::in_memory().unwrap())
+                .with_doc_db(open_doc_db(&config.db_path, &config.embedding_model).unwrap()),
+        );
+        assert!(load_docs_from_db(state.clone()).await);
+        assert!(state.indexing_complete.load(Ordering::Acquire));
+        let docs = state.documents.lock().await;
+        assert!(docs.contains_key("dbdoc"));
+        let bm25 = state.bm25_index.lock().await;
+        assert!(!bm25.search(&["hydrated".to_string()], 5).is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_backfill_skips_writes_when_not_leader() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = test_config(dir.path());
+        std::fs::write(dir.path().join("a.md"), "hello leader test").unwrap();
+        let store = MemoryBlockStore::in_memory().unwrap();
+        let state = Arc::new(AppState::new(config.clone(), store));
+        let _leader = try_acquire_backfill_leader(&config.cache_dir).unwrap();
+        background_backfill(state.clone(), false).await;
+        assert!(state.indexing_complete.load(Ordering::Acquire));
+        assert!(state.documents.lock().await.values().any(|d| d.content.contains("hello")));
     }
 
 }

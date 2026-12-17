@@ -1,5 +1,6 @@
 //! HTTP transport for the MCP server plus thin REST endpoints.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -18,7 +19,23 @@ use super::{
     WorkspaceParams,
 };
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const PROTOCOL_VERSION: &str = "2025-03-26";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+
+#[derive(Clone)]
+struct HttpSession {
+    #[allow(dead_code)]
+    protocol_version: String,
+}
+
+type Sessions = Arc<tokio::sync::Mutex<HashMap<String, HttpSession>>>;
+
+pub fn negotiate_protocol_version(requested: Option<&str>) -> String {
+    match requested {
+        Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v.to_string(),
+        _ => PROTOCOL_VERSION.to_string(),
+    }
+}
 
 pub fn pid_file_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("serve-http.pid")
@@ -97,6 +114,7 @@ pub async fn serve_http_listener(
         let _ = write_pid_file(path, std::process::id(), port);
     }
     let server = McpServer::new(state);
+    let sessions: Sessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     eprintln!("[openkb] MCP HTTP server listening on http://127.0.0.1:{port}/mcp");
     loop {
         let (stream, _addr) = match listener.accept().await {
@@ -107,13 +125,14 @@ pub async fn serve_http_listener(
             }
         };
         let server = server.clone();
+        let sessions = sessions.clone();
         tokio::spawn(async move {
-            handle_connection(stream, server).await;
+            handle_connection(stream, server, sessions).await;
         });
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, server: McpServer) {
+async fn handle_connection(mut stream: TcpStream, server: McpServer, sessions: Sessions) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -137,11 +156,15 @@ async fn handle_connection(mut stream: TcpStream, server: McpServer) {
     let path_full = parts.next().unwrap_or("/").to_string();
     let path = path_full.split('?').next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
+    let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+            let key = k.trim().to_lowercase();
+            let value = v.trim().to_string();
+            if key == "content-length" {
+                content_length = value.parse().unwrap_or(0);
             }
+            headers.insert(key, value);
         }
     }
     while buf.len() < header_end + content_length {
@@ -153,7 +176,7 @@ async fn handle_connection(mut stream: TcpStream, server: McpServer) {
     }
     let end = (header_end + content_length).min(buf.len());
     let body = &buf[header_end..end];
-    let response = route(&server, &method, &path, body).await;
+    let response = route(&server, &sessions, &method, &path, &headers, body).await;
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.flush().await;
 }
@@ -162,19 +185,93 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn cors_headers() -> Vec<(String, String)> {
+    vec![
+        ("Access-Control-Allow-Origin".to_string(), "*".to_string()),
+        (
+            "Access-Control-Allow-Headers".to_string(),
+            "content-type, authorization, accept, mcp-session-id, mcp-protocol-version".to_string(),
+        ),
+        (
+            "Access-Control-Allow-Methods".to_string(),
+            "GET, POST, DELETE, OPTIONS".to_string(),
+        ),
+        (
+            "Access-Control-Expose-Headers".to_string(),
+            "Mcp-Session-Id, MCP-Protocol-Version".to_string(),
+        ),
+    ]
+}
+
+fn build_response(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> String {
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n");
+    for (k, v) in cors_headers() {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    ));
+    out
+}
+
 fn json_response(status: u16, reason: &str, body: &str) -> String {
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    build_response(status, reason, "application/json", &[], body)
+}
+
+fn json_response_with(
+    status: u16,
+    reason: &str,
+    body: &str,
+    headers: &[(String, String)],
+) -> String {
+    build_response(status, reason, "application/json", headers, body)
+}
+
+fn sse_response(
+    status: u16,
+    reason: &str,
+    payload: &Value,
+    headers: &[(String, String)],
+) -> String {
+    let mut all = headers.to_vec();
+    all.push(("Cache-Control".to_string(), "no-cache".to_string()));
+    let body = format!("event: message\ndata: {}\n\n", payload);
+    build_response(
+        status,
+        reason,
+        "text/event-stream; charset=utf-8",
+        &all,
+        &body,
     )
 }
 
-fn accepted() -> String {
-    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+fn accepted_with(headers: &[(String, String)]) -> String {
+    build_response(202, "Accepted", "application/json", headers, "")
 }
 
 fn no_content() -> String {
-    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+    build_response(204, "No Content", "application/json", &[], "")
+}
+
+fn method_not_allowed() -> String {
+    build_response(
+        405,
+        "Method Not Allowed",
+        "application/json",
+        &[("Allow".to_string(), "POST, DELETE".to_string())],
+        &json!({"status": "error", "error": "method not allowed for /mcp (no server-initiated SSE stream)"}).to_string(),
+    )
 }
 
 fn bad_request(e: impl std::fmt::Display) -> String {
@@ -185,11 +282,21 @@ fn bad_request(e: impl std::fmt::Display) -> String {
     )
 }
 
-async fn route(server: &McpServer, method: &str, path: &str, body: &[u8]) -> String {
+async fn route(
+    server: &McpServer,
+    sessions: &Sessions,
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> String {
     if method == "OPTIONS" {
         return no_content();
     }
     match (method, path) {
+        ("GET", "/mcp") => return method_not_allowed(),
+        ("DELETE", "/mcp") => return delete_mcp(sessions, headers).await,
+        ("POST", "/mcp") => return post_mcp(server, sessions, headers, body).await,
         ("GET", "/health") => {
             let docs = server.state.documents.lock().await.len();
             let payload = json!({
@@ -310,22 +417,149 @@ async fn route(server: &McpServer, method: &str, path: &str, body: &[u8]) -> Str
             Ok(p) => json_response(200, "OK", &server.handle_agent_memory(p).await),
             Err(e) => bad_request(e),
         },
-        ("POST", "/mcp") => match serde_json::from_slice::<Value>(body) {
-            Ok(req) => match handle_mcp_jsonrpc(server, &req).await {
-                Some(resp) => json_response(200, "OK", &resp.to_string()),
-                None => accepted(),
-            },
-            Err(e) => json_response(
-                400,
-                "Bad Request",
-                &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {e}")}}).to_string(),
-            ),
-        },
         _ => json_response(
             404,
             "Not Found",
             &json!({"status": "error", "error": "not found"}).to_string(),
         ),
+    }
+}
+
+async fn delete_mcp(sessions: &Sessions, headers: &HashMap<String, String>) -> String {
+    let Some(sid) = headers
+        .get("mcp-session-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_response(
+            400,
+            "Bad Request",
+            &json!({"status": "error", "error": "missing Mcp-Session-Id header"}).to_string(),
+        );
+    };
+    let removed = sessions.lock().await.remove(&sid).is_some();
+    if removed {
+        return no_content();
+    }
+    json_response(
+        404,
+        "Not Found",
+        &json!({"status": "error", "error": format!("unknown session: {sid}")}).to_string(),
+    )
+}
+
+async fn post_mcp(
+    server: &McpServer,
+    sessions: &Sessions,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> String {
+    let accept = headers
+        .get("accept")
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "*/*".to_string());
+    let allow_json = accept.is_empty()
+        || accept.contains("application/json")
+        || accept.contains("*/*");
+    let allow_sse = accept.contains("text/event-stream") || accept.contains("*/*");
+    if !allow_json && !allow_sse {
+        return json_response(
+            406,
+            "Not Acceptable",
+            &json!({"status": "error", "error": "Accept must include application/json or text/event-stream"}).to_string(),
+        );
+    }
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                400,
+                "Bad Request",
+                &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {e}")}}).to_string(),
+            )
+        }
+    };
+    let existing_session = headers
+        .get("mcp-session-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(sid) = &existing_session {
+        if !sessions.lock().await.contains_key(sid) {
+            return json_response(
+                404,
+                "Not Found",
+                &json!({"status": "error", "error": format!("unknown session: {sid}")}).to_string(),
+            );
+        }
+    }
+
+    let is_batch = parsed.is_array();
+    let items: Vec<Value> = if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else {
+        vec![parsed]
+    };
+    if is_batch && items.is_empty() {
+        return json_response(
+            400,
+            "Bad Request",
+            &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: empty batch"}}).to_string(),
+        );
+    }
+
+    let mut responses: Vec<Value> = Vec::new();
+    let mut session_out: Option<String> = existing_session.clone();
+    let mut negotiated: Option<String> = None;
+    let mut is_initialize = false;
+    for item in &items {
+        let method = item.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method == "initialize" && item.get("id").is_some() {
+            is_initialize = true;
+            let requested = item
+                .pointer("/params/protocolVersion")
+                .and_then(|v| v.as_str());
+            let pv = negotiate_protocol_version(requested);
+            negotiated = Some(pv.clone());
+            let sid = match &session_out {
+                Some(sid) => sid.clone(),
+                None => {
+                    let sid = ulid::Ulid::new().to_string();
+                    session_out = Some(sid.clone());
+                    sid
+                }
+            };
+            sessions.lock().await.insert(
+                sid,
+                HttpSession {
+                    protocol_version: pv,
+                },
+            );
+        }
+        if let Some(resp) = handle_mcp_jsonrpc(server, item).await {
+            responses.push(resp);
+        }
+    }
+    let mut extra: Vec<(String, String)> = Vec::new();
+    if let Some(sid) = &session_out {
+        if is_initialize {
+            extra.push(("Mcp-Session-Id".to_string(), sid.clone()));
+        }
+    }
+    if let Some(pv) = &negotiated {
+        extra.push(("MCP-Protocol-Version".to_string(), pv.clone()));
+    }
+    if responses.is_empty() {
+        return accepted_with(&extra);
+    }
+    let payload = if is_batch {
+        Value::Array(responses)
+    } else {
+        responses.remove(0)
+    };
+    if allow_json {
+        json_response_with(200, "OK", &payload.to_string(), &extra)
+    } else {
+        sse_response(200, "OK", &payload, &extra)
     }
 }
 
@@ -402,10 +636,10 @@ pub async fn handle_mcp_jsonrpc(server: &McpServer, req: &Value) -> Option<Value
     };
     let outcome: Result<Value, (i32, String)> = match method {
         "initialize" => Ok(json!({
-            "protocolVersion": req
-                .pointer("/params/protocolVersion")
-                .and_then(|v| v.as_str())
-                .unwrap_or(PROTOCOL_VERSION),
+            "protocolVersion": negotiate_protocol_version(
+                req.pointer("/params/protocolVersion")
+                    .and_then(|v| v.as_str())
+            ),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "openkb", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Local knowledge and memory engine. For questions about documents, past decisions, preferences, or error patterns: call openkb_search or openkb_query first, then openkb_get to read full context before answering and cite sources. At session start call openkb_memory action=recall; when learning durable facts call openkb_memory action=remember/distill/handoff."
@@ -660,6 +894,158 @@ mod tests {
         assert!(body.contains("\"openkb_search\""), "body: {body}");
         assert!(body.contains("\"openkb_get\""), "body: {body}");
         assert!(body.contains("\"openkb_memory\""), "body: {body}");
+    }
+
+
+    async fn http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, std::collections::HashMap<String, String>, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", body.len());
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        let mut parts = text.splitn(2, "\r\n\r\n");
+        let head = parts.next().unwrap_or("").to_string();
+        let body = parts.next().unwrap_or("").to_string();
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut map = std::collections::HashMap::new();
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                map.insert(k.trim().to_lowercase(), v.trim().to_string());
+            }
+        }
+        (status, map, body)
+    }
+
+    #[tokio::test]
+    async fn mcp_streamable_http_protocol_compat() {
+        let (_dir, server) = test_server();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = server.state.clone();
+        tokio::spawn(async move {
+            let _ = serve_http_listener(state, listener, addr.port(), None).await;
+        });
+
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"compat","version":"1"}}}"#;
+        let (status, headers, body) = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Accept", "application/json, text/event-stream")],
+            init_body,
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body}");
+        assert!(headers.get("content-type").unwrap().contains("application/json"));
+        let sid = headers.get("mcp-session-id").expect("session id header").clone();
+        assert!(headers.get("mcp-protocol-version").unwrap() == "2025-03-26");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+        assert!(v["result"]["instructions"].as_str().unwrap().contains("openkb_search"));
+
+        let notify = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let (status, _, _) = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid), ("Accept", "application/json, text/event-stream")],
+            notify,
+        )
+        .await;
+        assert_eq!(status, 202);
+
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let (status, _, body) = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Mcp-Session-Id", &sid),
+                ("MCP-Protocol-Version", "2025-03-26"),
+                ("Accept", "application/json, text/event-stream"),
+            ],
+            list,
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let names: Vec<&str> = v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"openkb_search"));
+        assert!(names.contains(&"openkb_query"));
+
+        let old_init = r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"old","version":"1"}}}"#;
+        let (_, headers, body) = http_request(addr, "POST", "/mcp", &[("Accept", "application/json")], old_init).await;
+        assert!(headers.get("mcp-session-id").is_some());
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], "2024-11-05");
+
+        let unknown_init = r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}"#;
+        let (_, _, body) = http_request(addr, "POST", "/mcp", &[("Accept", "application/json")], unknown_init).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+
+        let (status, headers, _) = http_request(addr, "GET", "/mcp", &[], "").await;
+        assert_eq!(status, 405);
+        assert_eq!(headers.get("allow").unwrap(), "POST, DELETE");
+
+        let (status, _, _) = http_request(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid)], "").await;
+        assert_eq!(status, 204);
+        let (status, _, _) = http_request(addr, "POST", "/mcp", &[("Mcp-Session-Id", &sid)], list).await;
+        assert_eq!(status, 404);
+        let (status, _, _) = http_request(addr, "DELETE", "/mcp", &[], "").await;
+        assert_eq!(status, 400);
+    }
+
+    #[tokio::test]
+    async fn mcp_streamable_http_sse_and_accept_and_batch() {
+        let (_dir, server) = test_server();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = server.state.clone();
+        tokio::spawn(async move {
+            let _ = serve_http_listener(state, listener, addr.port(), None).await;
+        });
+
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"sse","version":"1"}}}"#;
+        let (status, headers, body) = http_request(addr, "POST", "/mcp", &[("Accept", "text/event-stream")], init).await;
+        assert_eq!(status, 200);
+        assert!(headers.get("content-type").unwrap().starts_with("text/event-stream"));
+        assert!(headers.get("mcp-session-id").is_some());
+        let data_line = body.lines().find(|l| l.starts_with("data: ")).expect("sse data line");
+        let v: Value = serde_json::from_str(data_line.trim_start_matches("data: ")).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+
+        let (status, _, _) = http_request(addr, "POST", "/mcp", &[("Accept", "text/plain")], init).await;
+        assert_eq!(status, 406);
+
+        let batch = r#"[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/list"}]"#;
+        let (status, _, body) = http_request(addr, "POST", "/mcp", &[("Accept", "application/json")], batch).await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["id"], 2);
     }
 
 }

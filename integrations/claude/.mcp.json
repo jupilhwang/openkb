@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "openkb": {
-      "command": "openkb",
-      "args": ["serve"]
+      "type": "http",
+      "url": "http://127.0.0.1:7777/mcp"
     }
   }
 }

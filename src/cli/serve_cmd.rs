@@ -1,14 +1,17 @@
 //! Serve subcommand — stdio MCP (default), HTTP MCP server, and daemon lifecycle.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use clap::Args;
 
+use crate::cli::daemon_cmd::{kickstart_launchd, launchd_loaded, unregister_launchd};
 use crate::config::Config;
 use crate::server::http::{
-    daemon_status, pid_file_path, process_alive, read_pid_file, run_http_server, stop_daemon,
+    bind_http, daemon_status, pid_file_path, process_alive, read_pid_file, serve_http_listener,
+    stop_daemon,
 };
-use crate::server::{boot_index, index_embeddings, init_app_state, McpServer};
+use crate::server::{background_backfill, init_app_state, McpServer};
 
 const DEFAULT_HTTP_PORT: u16 = 7777;
 
@@ -30,6 +33,9 @@ pub struct ServeArgs {
     /// Stop the HTTP daemon.
     #[arg(long)]
     pub stop: bool,
+    /// Restart the HTTP daemon (launchd kickstart when loaded).
+    #[arg(long)]
+    pub restart: bool,
 }
 
 fn resolve_port(args: &ServeArgs) -> u16 {
@@ -51,7 +57,23 @@ pub async fn execute(args: &ServeArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if args.stop {
-        println!("{}", stop_daemon(&pid_path)?);
+        if launchd_loaded() {
+            unregister_launchd()?;
+            let _ = stop_daemon(&pid_path);
+            println!("stopped openkb launchd service");
+        } else {
+            println!("{}", stop_daemon(&pid_path)?);
+        }
+        return Ok(());
+    }
+    if args.restart {
+        if launchd_loaded() {
+            kickstart_launchd()?;
+            println!("restarted openkb launchd service");
+        } else {
+            let _ = stop_daemon(&pid_path);
+            spawn_daemon(&Config::from_env(), resolve_port(args))?;
+        }
         return Ok(());
     }
     if args.daemon && !args.http {
@@ -69,22 +91,27 @@ pub async fn execute(args: &ServeArgs) -> anyhow::Result<()> {
     }
 
     let state = init_app_state(config)?;
-    let index_state = state.clone();
-    tokio::spawn(async move {
-        boot_index(index_state.clone()).await;
-        index_embeddings(index_state).await;
-    });
-
     if args.http {
+        let (listener, actual) = bind_http(port).await?;
         let pid = pid_file_path(&state.config.cache_dir);
-        run_http_server(state, port, Some(pid)).await?;
+        let bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            background_backfill(bg, true).await;
+        });
+        serve_http_listener(state, listener, actual, Some(pid)).await?;
     } else {
+        let bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            background_backfill(bg, false).await;
+        });
         McpServer::new(state).run_stdio().await?;
     }
     Ok(())
 }
 
-fn spawn_daemon(config: &Config, port: u16) -> anyhow::Result<()> {
+pub(crate) fn spawn_daemon(config: &Config, port: u16) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.cache_dir)?;
     let log_path = config.cache_dir.join("serve-http.log");
     let log = std::fs::OpenOptions::new()
@@ -128,6 +155,7 @@ mod tests {
             port,
             status: false,
             stop: false,
+            restart: false,
         }
     }
 
