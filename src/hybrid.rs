@@ -425,7 +425,8 @@ fn find_min_span(content_lower: &str, terms: &[&str]) -> Option<usize> {
         let mut start = 0;
         while let Some(idx) = content_lower[start..].find(&term_lower) {
             pos_list.push(start + idx);
-            start += idx + 1;
+            let at = start + idx;
+            start = at + content_lower[at..].chars().next().map_or(1, char::len_utf8);
         }
         if pos_list.is_empty() {
             return None;
@@ -580,6 +581,13 @@ mod tests {
         let content = "the quick brown fox jumps";
         let span = find_min_span(content, &["quick", "fox"]);
         assert!(span.is_some());
+    }
+
+    #[test]
+    fn find_min_span_multibyte_terms() {
+        let content = "수출입은행 미팅 자료, 수출입은행 회의";
+        assert!(find_min_span(content, &["수출입은행", "미팅"]).is_some());
+        assert!(find_min_span(content, &["은", "행"]).is_some());
     }
 
     #[test]
