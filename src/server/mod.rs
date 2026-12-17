@@ -32,7 +32,7 @@ pub use format::{
 };
 pub use init::{
     boot_index, index_embeddings, init_app_state, migrate_cache_dir, open_doc_db,
-    seed_default_blocks,
+    seed_default_blocks, sync_vfs_index,
 };
 pub use params::{
     CtxExecuteParams, CtxFetchParams, MemoryParams, SearchParams,

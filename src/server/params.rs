@@ -256,6 +256,30 @@ pub struct WorkspaceParams {
     /// Peer namespace.
     #[schemars(description = "Peer namespace")]
     pub namespace: Option<String>,
+    /// Crawl depth (0 = single page).
+    #[schemars(description = "Crawl depth for site ingestion")]
+    pub depth: Option<u32>,
+    /// Maximum pages to crawl/fetch.
+    #[schemars(description = "Maximum pages for crawl/feed/sitemap ingestion")]
+    pub max_pages: Option<usize>,
+    /// Delay between crawl requests in ms (default 1000).
+    #[schemars(description = "Delay between crawl requests in milliseconds")]
+    pub delay_ms: Option<u64>,
+    /// Restrict crawling to a URL path prefix.
+    #[schemars(description = "Restrict crawl to URL path prefix")]
+    pub same_prefix: Option<String>,
+    /// Use sitemap.xml when crawling (default true).
+    #[schemars(description = "Use sitemap.xml when crawling (default true)")]
+    pub sitemap: Option<bool>,
+    /// Table name for database sources.
+    #[schemars(description = "Table name for db sources")]
+    pub table: Option<String>,
+    /// Environment variable holding a database URL.
+    #[schemars(description = "Env var name containing the database URL")]
+    pub url_env: Option<String>,
+    /// Database URL (sqlite:// or postgres://).
+    #[schemars(description = "Database URL (sqlite:// or postgres://)")]
+    pub db_url: Option<String>,
 }
 
 /// Parameters for the `ctx_execute` tool.

@@ -61,6 +61,30 @@ pub struct WorkspaceArgs {
     /// Peer namespace.
     #[arg(long)]
     pub namespace: Option<String>,
+    /// Crawl depth for site ingestion.
+    #[arg(long)]
+    pub depth: Option<u32>,
+    /// Maximum pages for crawl/feed/sitemap ingestion.
+    #[arg(long)]
+    pub max_pages: Option<usize>,
+    /// Delay between crawl requests in ms.
+    #[arg(long)]
+    pub delay_ms: Option<u64>,
+    /// Restrict crawling to a URL path prefix.
+    #[arg(long)]
+    pub same_prefix: Option<String>,
+    /// Use sitemap.xml when crawling (pass --sitemap false to disable).
+    #[arg(long)]
+    pub sitemap: Option<bool>,
+    /// Table name for database sources.
+    #[arg(long)]
+    pub table: Option<String>,
+    /// Env var name containing a database URL.
+    #[arg(long)]
+    pub url_env: Option<String>,
+    /// Database URL (sqlite:// or postgres://).
+    #[arg(long)]
+    pub db_url: Option<String>,
 }
 
 /// Execute the workspace subcommand.
@@ -100,6 +124,14 @@ pub fn execute_with_config(
         name: args.name.clone(),
         peer_id: args.peer_id.clone(),
         namespace: args.namespace.clone(),
+        depth: args.depth,
+        max_pages: args.max_pages,
+        delay_ms: args.delay_ms,
+        same_prefix: args.same_prefix.clone(),
+        sitemap: args.sitemap,
+        table: args.table.clone(),
+        url_env: args.url_env.clone(),
+        db_url: args.db_url.clone(),
     };
     let rt = tokio::runtime::Runtime::new()?;
     let output = rt.block_on(execute_workspace(config, &params));
@@ -134,6 +166,14 @@ mod tests {
             name: None,
             peer_id: None,
             namespace: None,
+            depth: None,
+            max_pages: None,
+            delay_ms: None,
+            same_prefix: None,
+            sitemap: None,
+            table: None,
+            url_env: None,
+            db_url: None,
         }
     }
 

@@ -213,6 +213,19 @@ impl VirtualFs {
         Ok(())
     }
 
+    pub fn remove(&self, uri: &str) -> Result<bool, VfsError> {
+        let path = self.resolve(uri)?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(true)
+    }
+
     pub fn glob(&self, pattern: &str) -> Result<Vec<String>, VfsError> {
         let normalized = Self::normalize_uri(pattern)?;
         let re = glob_to_regex(&normalized)?;

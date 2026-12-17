@@ -11,6 +11,14 @@ use thiserror::Error;
 
 use crate::vfs::{VfsError, VirtualFs};
 
+mod convert;
+mod crawl;
+mod db;
+mod sources;
+
+pub use convert::{csv_to_markdown, extract_html, json_to_text, rows_to_markdown_table};
+pub use sources::{load_sources_file, SourcedIngest};
+
 #[derive(Error, Debug)]
 pub enum ResourceError {
     #[error("unsupported source: {0}")]
@@ -27,6 +35,8 @@ pub enum ResourceError {
     Json(#[from] serde_json::Error),
     #[error("invalid target: {0}")]
     InvalidTarget(String),
+    #[error("database error: {0}")]
+    Database(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +48,16 @@ pub struct ResourceRecord {
     pub tags: Vec<String>,
     pub watch_interval: f64,
     pub last_refreshed: i64,
+    #[serde(default)]
+    pub canonical: Option<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub options: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -47,6 +67,47 @@ pub struct IngestOptions {
     pub tags: Vec<String>,
     pub site: bool,
     pub watch_interval: f64,
+    pub depth: Option<u32>,
+    pub max_pages: Option<usize>,
+    pub delay_ms: Option<u64>,
+    pub same_prefix: Option<String>,
+    pub sitemap: Option<bool>,
+    pub query: Option<String>,
+    pub table: Option<String>,
+    pub url_env: Option<String>,
+    pub db_url: Option<String>,
+}
+
+impl IngestOptions {
+    pub fn to_stored_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "to": self.to,
+            "depth": self.depth,
+            "max_pages": self.max_pages,
+            "delay_ms": self.delay_ms,
+            "same_prefix": self.same_prefix,
+            "sitemap": self.sitemap,
+            "query": self.query,
+            "table": self.table,
+            "url_env": self.url_env,
+        })
+    }
+
+    pub fn from_stored_json(v: &serde_json::Value) -> Self {
+        let get_str = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+        Self {
+            to: get_str("to"),
+            depth: v.get("depth").and_then(|x| x.as_u64()).map(|x| x as u32),
+            max_pages: v.get("max_pages").and_then(|x| x.as_u64()).map(|x| x as usize),
+            delay_ms: v.get("delay_ms").and_then(|x| x.as_u64()),
+            same_prefix: get_str("same_prefix"),
+            sitemap: v.get("sitemap").and_then(|x| x.as_bool()),
+            query: get_str("query"),
+            table: get_str("table"),
+            url_env: get_str("url_env"),
+            ..Default::default()
+        }
+    }
 }
 
 pub struct ResourceStore {
@@ -121,6 +182,29 @@ impl ResourceStore {
     }
 }
 
+fn new_record(
+    uri: String,
+    source: String,
+    kind: &str,
+    description: &str,
+    now: i64,
+) -> ResourceRecord {
+    ResourceRecord {
+        uri,
+        source,
+        kind: kind.to_string(),
+        description: description.to_string(),
+        tags: Vec::new(),
+        watch_interval: 0.0,
+        last_refreshed: now,
+        canonical: None,
+        etag: None,
+        last_modified: None,
+        content_hash: None,
+        options: None,
+    }
+}
+
 fn ensure_resources_prefix(rel: String) -> String {
     if rel == "resources" || rel.starts_with("resources/") {
         rel
@@ -149,7 +233,10 @@ fn copy_dir_into(vfs: &VirtualFs, src: &Path, target_rel: &str) -> Result<(), Re
             copy_dir_into(vfs, &path, &child_target)?;
         } else if file_type.is_file() {
             let bytes = std::fs::read(&path)?;
-            vfs.write_bytes(&child_target, &bytes)?;
+            match convert::convert_file_content(&child_target, &bytes) {
+                Some(text) => vfs.write(&child_target, &text)?,
+                None => vfs.write_bytes(&child_target, &bytes)?,
+            }
         }
     }
     Ok(())
@@ -178,9 +265,36 @@ pub async fn ingest(
     source: &str,
     opts: &IngestOptions,
 ) -> Result<ResourceRecord, ResourceError> {
-    let trimmed = source.trim();
-    let mut record = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        ingest_url(vfs, trimmed, opts.site, opts.to.as_deref(), &opts.description).await?
+    let resolved = if let Some(env_name) = opts.url_env.as_deref() {
+        std::env::var(env_name).map_err(|_| {
+            ResourceError::InvalidTarget(format!("environment variable '{env_name}' is not set"))
+        })?
+    } else if let Some(db_url) = opts.db_url.as_deref() {
+        db_url.to_string()
+    } else {
+        source.trim().to_string()
+    };
+    let trimmed = resolved.trim();
+    let mut record = if trimmed.starts_with("sqlite://")
+        || trimmed.starts_with("postgres://")
+        || trimmed.starts_with("postgresql://")
+    {
+        db::ingest_db(vfs, trimmed, opts).await?
+    } else if trimmed.starts_with("mysql://") {
+        return Err(ResourceError::UnsupportedSource(
+            "mysql:// is not supported in this build; use sqlite:// or postgres://".into(),
+        ));
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        ingest_url_with_opts(
+            vfs,
+            trimmed,
+            opts.site,
+            opts.to.as_deref(),
+            &opts.description,
+            opts,
+            None,
+        )
+        .await?
     } else if is_git_source(trimmed) {
         ingest_git(vfs, trimmed, opts.to.as_deref(), &opts.description)?
     } else if trimmed.contains("://") {
@@ -190,6 +304,7 @@ pub async fn ingest(
     };
     record.tags = opts.tags.clone();
     record.watch_interval = opts.watch_interval;
+    record.options = Some(opts.to_stored_json());
     Ok(record)
 }
 
@@ -224,16 +339,17 @@ pub fn ingest_local(
         };
         let target_rel = ensure_resources_prefix(target_rel);
         let bytes = std::fs::read(&src)?;
-        vfs.write_bytes(&target_rel, &bytes)?;
-        Ok(ResourceRecord {
-            uri: format!("viking://{target_rel}"),
-            source: src.to_string_lossy().into_owned(),
-            kind: "file".into(),
-            description: description.to_string(),
-            tags: Vec::new(),
-            watch_interval: 0.0,
-            last_refreshed: now,
-        })
+        match convert::convert_file_content(&target_rel, &bytes) {
+            Some(text) => vfs.write(&target_rel, &text)?,
+            None => vfs.write_bytes(&target_rel, &bytes)?,
+        }
+        Ok(new_record(
+            format!("viking://{target_rel}"),
+            src.to_string_lossy().into_owned(),
+            "file",
+            description,
+            now,
+        ))
     } else if src.is_dir() {
         let dir_name = src
             .file_name()
@@ -245,15 +361,13 @@ pub fn ingest_local(
         };
         let target_rel = ensure_resources_prefix(target_rel);
         copy_dir_into(vfs, &src, &target_rel)?;
-        Ok(ResourceRecord {
-            uri: format!("viking://{target_rel}"),
-            source: src.to_string_lossy().into_owned(),
-            kind: "dir".into(),
-            description: description.to_string(),
-            tags: Vec::new(),
-            watch_interval: 0.0,
-            last_refreshed: now,
-        })
+        Ok(new_record(
+            format!("viking://{target_rel}"),
+            src.to_string_lossy().into_owned(),
+            "dir",
+            description,
+            now,
+        ))
     } else {
         Err(ResourceError::InvalidTarget(format!(
             "unsupported path: {}",
@@ -288,15 +402,13 @@ pub fn ingest_git(
     let copy_result = copy_dir_into(vfs, &tmp, &target_rel);
     let _ = std::fs::remove_dir_all(&tmp);
     copy_result?;
-    Ok(ResourceRecord {
-        uri: format!("viking://{target_rel}"),
-        source: url.to_string(),
-        kind: "git".into(),
-        description: description.to_string(),
-        tags: Vec::new(),
-        watch_interval: 0.0,
-        last_refreshed: chrono::Utc::now().timestamp(),
-    })
+    Ok(new_record(
+        format!("viking://{target_rel}"),
+        url.to_string(),
+        "git",
+        description,
+        chrono::Utc::now().timestamp(),
+    ))
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -411,14 +523,32 @@ fn normalize_url(url: &str) -> String {
     url.split('#').next().unwrap_or(url).to_string()
 }
 
-async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, ResourceError> {
-    let resp = client
-        .get(url)
-        .header("User-Agent", "openkb/0.1")
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(resp.text().await?)
+fn crawl_options_from(opts: &IngestOptions) -> crawl::CrawlOptions {
+    crawl::CrawlOptions {
+        depth: opts.depth.unwrap_or(1),
+        max_pages: opts.max_pages.unwrap_or(25),
+        delay_ms: opts.delay_ms.unwrap_or(1000),
+        sitemap: opts.sitemap.unwrap_or(true),
+        same_prefix: opts.same_prefix.clone(),
+    }
+}
+
+fn default_page_name_md(url: &str) -> String {
+    let rest = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url);
+    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("").trim_matches('/');
+    if path.is_empty() {
+        return "index.md".to_string();
+    }
+    let safe = sanitize_path(path);
+    if safe.ends_with(".md") {
+        safe
+    } else {
+        format!("{safe}.md")
+    }
 }
 
 pub async fn ingest_url(
@@ -428,78 +558,185 @@ pub async fn ingest_url(
     to: Option<&str>,
     description: &str,
 ) -> Result<ResourceRecord, ResourceError> {
+    ingest_url_with_opts(
+        vfs,
+        url,
+        site,
+        to,
+        description,
+        &IngestOptions::default(),
+        None,
+    )
+    .await
+}
+
+pub async fn ingest_url_with_opts(
+    vfs: &VirtualFs,
+    url: &str,
+    site: bool,
+    to: Option<&str>,
+    description: &str,
+    opts: &IngestOptions,
+    previous: Option<&ResourceRecord>,
+) -> Result<ResourceRecord, ResourceError> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(ResourceError::UnsupportedSource(url.to_string()));
     }
+    if site {
+        let crawl_opts = crawl_options_from(opts);
+        let result = crawl::crawl_site(vfs, url, to, description, &crawl_opts).await?;
+        return Ok(result.record);
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .user_agent(crawl::USER_AGENT)
         .build()?;
+    let mut req = client.get(url);
+    if let Some(prev) = previous {
+        if let Some(etag) = &prev.etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(lm) = &prev.last_modified {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+        }
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if status.as_u16() == 304 {
+        if let Some(prev) = previous {
+            return Ok(prev.clone());
+        }
+    }
+    if status.as_u16() == 404 || status.as_u16() == 410 {
+        if let Some(prev) = previous {
+            let _ = vfs.remove(&prev.uri);
+        }
+        return Err(ResourceError::InvalidTarget(format!(
+            "HTTP {} for {}",
+            status.as_u16(),
+            db::redact_url(url)
+        )));
+    }
+    if !status.is_success() {
+        return Err(ResourceError::InvalidTarget(format!(
+            "HTTP {} for {}",
+            status.as_u16(),
+            db::redact_url(url)
+        )));
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let last_modified = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let body = resp.text().await?;
+    if crawl::is_sitemap(&body) || crawl::is_feed(&body) {
+        return ingest_feed(vfs, url, &body, to, description, opts).await;
+    }
     let host = host_of(url).ok_or_else(|| ResourceError::UnsupportedSource(url.to_string()))?;
     let host_slug = sanitize_component(&host);
-    let now = chrono::Utc::now().timestamp();
-
-    if site {
-        let dir_rel = match to {
-            Some(t) if !t.trim().is_empty() => {
-                ensure_resources_prefix(VirtualFs::normalize_uri(t)?)
-            }
-            _ => format!("resources/{host_slug}"),
-        };
-        let root_body = fetch_text(&client, url).await?;
-        let root_rel = page_rel_path(&dir_rel, url, true);
-        vfs.write(&root_rel, &root_body)?;
-        let mut visited = std::collections::HashSet::new();
-        visited.insert(normalize_url(url));
-        let links = extract_links(url, &root_body);
-        for link in links {
-            if host_of(&link).as_deref() != Some(host.as_str()) {
-                continue;
-            }
-            if visited.len() >= 25 {
-                break;
-            }
-            if !visited.insert(normalize_url(&link)) {
-                continue;
-            }
-            if let Ok(body) = fetch_text(&client, &link).await {
-                let rel = page_rel_path(&dir_rel, &link, false);
-                vfs.write(&rel, &body)?;
+    let mut canonical = None;
+    let converted = if content_type.contains("json") {
+        convert::json_to_text(&body).unwrap_or_else(|_| body.clone())
+    } else if content_type.contains("csv") {
+        convert::csv_to_markdown(&body)
+    } else {
+        let doc = convert::extract_html(&body, url);
+        canonical = doc.canonical.clone();
+        crawl::format_crawled_page(&doc, url, canonical.as_deref().unwrap_or(url), description)
+    };
+    let target_rel = match to.filter(|t| !t.trim().is_empty()) {
+        Some(t) => {
+            let base = VirtualFs::normalize_uri(t)?;
+            if t.ends_with('/') || base.is_empty() {
+                format!("{base}/{}", default_page_name_md(url))
+            } else {
+                base
             }
         }
-        Ok(ResourceRecord {
-            uri: format!("viking://{dir_rel}"),
-            source: url.to_string(),
-            kind: "site".into(),
-            description: description.to_string(),
-            tags: Vec::new(),
-            watch_interval: 0.0,
-            last_refreshed: now,
-        })
+        _ => format!("resources/{host_slug}/{}", default_page_name_md(url)),
+    };
+    let target_rel = ensure_resources_prefix(target_rel);
+    vfs.write(&target_rel, &converted)?;
+    let mut record = new_record(
+        format!("viking://{target_rel}"),
+        db::redact_url(url),
+        "url",
+        description,
+        chrono::Utc::now().timestamp(),
+    );
+    record.canonical = canonical;
+    record.etag = etag;
+    record.last_modified = last_modified;
+    record.content_hash = Some(crawl::content_hash(&converted));
+    Ok(record)
+}
+
+async fn ingest_feed(
+    vfs: &VirtualFs,
+    url: &str,
+    body: &str,
+    to: Option<&str>,
+    description: &str,
+    opts: &IngestOptions,
+) -> Result<ResourceRecord, ResourceError> {
+    let is_sitemap = crawl::is_sitemap(body);
+    let urls = if is_sitemap {
+        crawl::parse_sitemap_urls(body)
     } else {
-        let body = fetch_text(&client, url).await?;
-        let target_rel = match to {
-            Some(t) if !t.trim().is_empty() => {
-                let base = VirtualFs::normalize_uri(t)?;
-                if t.ends_with('/') || base.is_empty() {
-                    format!("{base}/{}", default_page_name(url))
-                } else {
-                    base
-                }
-            }
-            _ => format!("resources/{host_slug}/{}", default_page_name(url)),
+        crawl::parse_feed_urls(body, url)
+    };
+    let host = host_of(url).ok_or_else(|| ResourceError::UnsupportedSource(url.to_string()))?;
+    let host_slug = sanitize_component(&host);
+    let dir_rel = match to.filter(|t| !t.trim().is_empty()) {
+        Some(t) => ensure_resources_prefix(VirtualFs::normalize_uri(t)?),
+        None => format!("resources/{host_slug}"),
+    };
+    let _ = vfs.remove(&dir_rel);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(crawl::USER_AGENT)
+        .build()?;
+    let max_pages = opts.max_pages.unwrap_or(25);
+    let delay = opts.delay_ms.unwrap_or(200);
+    for (i, page_url) in urls.iter().take(max_pages).enumerate() {
+        if i > 0 && delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let Ok(resp) = client.get(page_url).send().await else {
+            continue;
         };
-        let target_rel = ensure_resources_prefix(target_rel);
-        vfs.write(&target_rel, &body)?;
-        Ok(ResourceRecord {
-            uri: format!("viking://{target_rel}"),
-            source: url.to_string(),
-            kind: "url".into(),
-            description: description.to_string(),
-            tags: Vec::new(),
-            watch_interval: 0.0,
-            last_refreshed: now,
-        })
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(html) = resp.text().await else {
+            continue;
+        };
+        let doc = convert::extract_html(&html, page_url);
+        let canonical = doc.canonical.clone().unwrap_or_else(|| page_url.clone());
+        let rel = crawl::page_rel_md(&dir_rel, &canonical, false);
+        let stored = crawl::format_crawled_page(&doc, page_url, &canonical, description);
+        vfs.write(&rel, &stored)?;
     }
+    let kind = if is_sitemap { "sitemap" } else { "feed" };
+    Ok(new_record(
+        format!("viking://{dir_rel}"),
+        db::redact_url(url),
+        kind,
+        description,
+        chrono::Utc::now().timestamp(),
+    ))
 }
 
 pub async fn refresh_due(
@@ -516,6 +753,16 @@ pub async fn refresh_due(
         if record.last_refreshed + interval_secs > now {
             continue;
         }
+        let opts = record
+            .options
+            .as_ref()
+            .map(IngestOptions::from_stored_json)
+            .unwrap_or_default();
+        let uri_rel = record
+            .uri
+            .strip_prefix("viking://")
+            .unwrap_or(&record.uri)
+            .to_string();
         let mut updated = match record.kind.as_str() {
             "file" | "dir" => ingest_local(
                 vfs,
@@ -524,21 +771,52 @@ pub async fn refresh_due(
                 &record.description,
             )?,
             "git" => ingest_git(vfs, &record.source, Some(&record.uri), &record.description)?,
-            "url" | "site" => {
-                ingest_url(
+            "url" | "feed" | "sitemap" => {
+                ingest_url_with_opts(
                     vfs,
                     &record.source,
-                    record.kind == "site",
-                    Some(&record.uri),
+                    false,
+                    Some(&uri_rel),
                     &record.description,
+                    &opts,
+                    Some(&record),
                 )
                 .await?
+            }
+            "site" => {
+                crawl::crawl_site(
+                    vfs,
+                    &record.source,
+                    Some(&uri_rel),
+                    &record.description,
+                    &crawl_options_from(&opts),
+                )
+                .await?
+                .record
+            }
+            "db" => {
+                let db_source = if let Some(env_name) = opts.url_env.as_deref() {
+                    std::env::var(env_name).map_err(|_| {
+                        ResourceError::InvalidTarget(format!(
+                            "environment variable '{env_name}' is not set"
+                        ))
+                    })?
+                } else {
+                    record.source.clone()
+                };
+                let mut db_opts = opts.clone();
+                db_opts.to = Some(uri_rel.clone());
+                db_opts.description = record.description.clone();
+                db_opts.tags = record.tags.clone();
+                db_opts.watch_interval = record.watch_interval;
+                db::ingest_db(vfs, &db_source, &db_opts).await?
             }
             _ => continue,
         };
         updated.tags = record.tags.clone();
         updated.watch_interval = record.watch_interval;
         updated.last_refreshed = now;
+        updated.options = record.options.clone();
         store.upsert(updated.clone())?;
         refreshed.push(updated);
     }
@@ -657,7 +935,7 @@ mod tests {
         assert_eq!(rec.kind, "site");
         let files = vfs.glob("resources/**").unwrap();
         assert_eq!(files.len(), 2, "files: {files:?}");
-        assert!(files.iter().any(|f| f.ends_with("about.html")));
+        assert!(files.iter().any(|f| f.ends_with("about.md")));
         let all: String = files
             .iter()
             .map(|f| vfs.read(f).unwrap())
@@ -711,6 +989,11 @@ mod tests {
             tags: vec![],
             watch_interval: 30.0,
             last_refreshed: 0,
+            canonical: None,
+            etag: None,
+            last_modified: None,
+            content_hash: None,
+            options: None,
         };
         store.upsert(rec.clone()).unwrap();
         store.upsert(rec.clone()).unwrap();
@@ -770,4 +1053,95 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ResourceError::UnsupportedSource(_)));
     }
+
+    #[test]
+    fn local_ingest_converts_html_and_json() {
+        let dir = TempDir::new().unwrap();
+        let html = dir.path().join("page.html");
+        fs::write(&html, "<html><body><script>evil()</script><p>visible text</p></body></html>").unwrap();
+        let json = dir.path().join("data.json");
+        fs::write(&json, r#"[{"name":"alice","role":"dev"}]"#).unwrap();
+        let (_d, vfs) = vfs();
+        ingest_local(&vfs, &html, None, "").unwrap();
+        ingest_local(&vfs, &json, None, "").unwrap();
+        let h = vfs.read("viking://resources/page.html").unwrap();
+        assert!(h.contains("visible text") && !h.contains("evil()"));
+        let j = vfs.read("viking://resources/data.json").unwrap();
+        assert!(j.contains("alice") && j.contains("|"), "got: {j}");
+    }
+
+    #[tokio::test]
+    async fn feed_url_ingest_fetches_items_as_markdown() {
+        let base = serve(vec![
+            ("/feed.xml", "<rss><channel><item><link>/p1</link></item></channel></rss>"),
+            ("/p1", "<html><body><h1>Post One</h1><p>feed body</p></body></html>"),
+        ])
+        .await;
+        let (_d, vfs) = vfs();
+        let rec = ingest_url(&vfs, &format!("{base}/feed.xml"), false, None, "my feed")
+            .await
+            .unwrap();
+        assert_eq!(rec.kind, "feed");
+        let files = vfs.glob("resources/**").unwrap();
+        assert!(files.iter().any(|f| f.ends_with("p1.md")), "files: {files:?}");
+        let all: String = files.iter().map(|f| vfs.read(f).unwrap()).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("feed body") && all.contains("Post One"));
+    }
+
+    #[tokio::test]
+    async fn ingest_dispatches_sqlite_url() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("t.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE items (id INTEGER, name TEXT); INSERT INTO items VALUES (1, 'widget');").unwrap();
+        drop(conn);
+        let (_d, vfs) = vfs();
+        let opts = IngestOptions {
+            table: Some("items".into()),
+            description: "widgets".into(),
+            tags: vec!["db".into()],
+            ..Default::default()
+        };
+        let rec = ingest(&vfs, &format!("sqlite://{}", db.display()), &opts)
+            .await
+            .unwrap();
+        assert_eq!(rec.kind, "db");
+        assert_eq!(rec.tags, vec!["db"]);
+        let files = vfs.glob("resources/**").unwrap();
+        assert!(files.iter().any(|f| f.ends_with("items.md")), "files: {files:?}");
+    }
+
+    #[tokio::test]
+    async fn refresh_due_recrawls_site_using_stored_options() {
+        let base = serve(vec![("/", "<html><body>site refresh body</body></html>")]).await;
+        let (_d, vfs) = vfs();
+        let store = ResourceStore::new(vfs.root());
+        let mut rec = new_record(
+            "viking://resources/site".into(),
+            base.clone(),
+            "site",
+            "",
+            0,
+        );
+        rec.watch_interval = 5.0;
+        rec.last_refreshed = 1_000;
+        rec.options = Some(IngestOptions {
+            delay_ms: Some(0),
+            sitemap: Some(false),
+            ..Default::default()
+        }
+        .to_stored_json());
+        store.upsert(rec).unwrap();
+        let refreshed = refresh_due(&vfs, &store, 2_000).await.unwrap();
+        assert_eq!(refreshed.len(), 1);
+        let all: String = vfs
+            .glob("resources/**")
+            .unwrap()
+            .iter()
+            .map(|f| vfs.read(f).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("site refresh body"), "got: {all}");
+    }
+
 }

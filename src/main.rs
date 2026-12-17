@@ -17,6 +17,9 @@ async fn main() -> anyhow::Result<()> {
         openkb::cli::Commands::Workspace(ref args) => {
             openkb::cli::workspace_cmd::execute(args, cli.json)?;
         }
+        openkb::cli::Commands::Add(ref args) => {
+            openkb::cli::ingest_cmd::execute(args, cli.json).await?;
+        }
         openkb::cli::Commands::Doctor => {
             openkb::cli::doctor_cmd::execute(cli.json).await?;
         }

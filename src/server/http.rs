@@ -250,6 +250,14 @@ async fn route(server: &McpServer, method: &str, path: &str, body: &[u8]) -> Str
                     name: None,
                     peer_id: None,
                     namespace: None,
+                    depth: v.get("depth").and_then(|x| x.as_u64()).map(|x| x as u32),
+                    max_pages: v.get("max_pages").and_then(|x| x.as_u64()).map(|x| x as usize),
+                    delay_ms: v.get("delay_ms").and_then(|x| x.as_u64()),
+                    same_prefix: v.get("same_prefix").and_then(|x| x.as_str()).map(String::from),
+                    sitemap: v.get("sitemap").and_then(|x| x.as_bool()),
+                    table: v.get("table").and_then(|x| x.as_str()).map(String::from),
+                    url_env: v.get("url_env").and_then(|x| x.as_str()).map(String::from),
+                    db_url: v.get("db_url").and_then(|x| x.as_str()).map(String::from),
                 };
                 let result = server.handle_workspace(params).await;
                 let is_error = result.starts_with('❌');

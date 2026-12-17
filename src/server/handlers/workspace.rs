@@ -14,7 +14,22 @@ use super::super::McpServer;
 impl McpServer {
     /// Handle the workspace tool.
     pub async fn handle_workspace(&self, params: WorkspaceParams) -> String {
-        run_workspace(&self.state.config, &params).await
+        let result = run_workspace(&self.state.config, &params).await;
+        if matches!(params.action.as_str(), "ingest" | "refresh") && !result.starts_with('❌') {
+            self.reload_vfs_docs().await;
+        }
+        result
+    }
+
+    async fn reload_vfs_docs(&self) {
+        let docs = crate::indexer::index_vfs_resources(&self.state.config.vfs_root);
+        let mut doc_map = self.state.documents.lock().await;
+        let mut bm25 = self.state.bm25_index.lock().await;
+        for doc in &docs {
+            doc_map.insert(doc.id.clone(), doc.clone());
+            let tokens = crate::tokenizer::tokenize(&doc.content);
+            bm25.add_document(&doc.id, &tokens);
+        }
     }
 }
 
@@ -37,11 +52,11 @@ pub async fn run_workspace(config: &Config, params: &WorkspaceParams) -> String 
             "grep" => vfs_grep(&vfs, params),
             "find" => vfs_find(&vfs, params),
             // Resources
-            "ingest" => workspace_ingest(&vfs, &store, params).await,
+            "ingest" => workspace_ingest(&vfs, &store, config, params).await,
             "resources" => resources_list(&store),
             "watches" => watches_list(&store),
             "cancel_watch" => cancel_watch(&store, params),
-            "refresh" => refresh_due(&vfs, &store).await,
+            "refresh" => refresh_due(&vfs, &store, config).await,
             // Skills
             "skills" => skills_list(&vfs),
             "skill" => skills_load(&vfs, params),
@@ -184,21 +199,32 @@ fn vfs_find(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
 async fn workspace_ingest(
     vfs: &VirtualFs,
     store: &ResourceStore,
+    config: &Config,
     params: &WorkspaceParams,
 ) -> String {
-    let source = match require(
-        params.source.as_deref().or(params.path.as_deref()),
-        "source",
-    ) {
-        Ok(v) => v,
-        Err(e) => return status("❌", "Error", &e),
-    };
+    let source = params
+        .source
+        .as_deref()
+        .or(params.path.as_deref())
+        .unwrap_or("");
+    if source.is_empty() && params.db_url.is_none() && params.url_env.is_none() {
+        return status("❌", "Error", "'source' is required");
+    }
     let opts = IngestOptions {
         to: params.to.clone(),
         description: params.description.clone().unwrap_or_default(),
         tags: params.tags.clone().unwrap_or_default(),
         site: params.site.unwrap_or(false),
         watch_interval: params.watch_interval.unwrap_or(0.0),
+        depth: params.depth,
+        max_pages: params.max_pages,
+        delay_ms: params.delay_ms,
+        same_prefix: params.same_prefix.clone(),
+        sitemap: params.sitemap,
+        query: params.query.clone(),
+        table: params.table.clone(),
+        url_env: params.url_env.clone(),
+        db_url: params.db_url.clone(),
     };
     let record = match resources::ingest(vfs, source, &opts).await {
         Ok(r) => r,
@@ -207,6 +233,7 @@ async fn workspace_ingest(
     if let Err(e) = store.upsert(record.clone()) {
         return status("❌", "Error", &e.to_string());
     }
+    let _ = crate::server::sync_vfs_index(config).await;
     status(
         "✅",
         "Ingested",
@@ -250,13 +277,14 @@ fn cancel_watch(store: &ResourceStore, params: &WorkspaceParams) -> String {
     }
 }
 
-async fn refresh_due(vfs: &VirtualFs, store: &ResourceStore) -> String {
+async fn refresh_due(vfs: &VirtualFs, store: &ResourceStore, config: &Config) -> String {
     let now = chrono::Utc::now().timestamp();
     match resources::refresh_due(vfs, store, now).await {
         Ok(refreshed) if refreshed.is_empty() => {
             status("ℹ️", "Nothing due", "no resources need refresh")
         }
         Ok(refreshed) => {
+            let _ = crate::server::sync_vfs_index(config).await;
             let lines: Vec<String> = refreshed.iter().map(|r| r.uri.clone()).collect();
             status("✅", "Refreshed", &lines.join("\n"))
         }
@@ -478,6 +506,14 @@ mod tests {
             name: None,
             peer_id: None,
             namespace: None,
+            depth: None,
+            max_pages: None,
+            delay_ms: None,
+            same_prefix: None,
+            sitemap: None,
+            table: None,
+            url_env: None,
+            db_url: None,
         }
     }
 

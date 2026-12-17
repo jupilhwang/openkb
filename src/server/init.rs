@@ -130,11 +130,18 @@ pub async fn boot_index(state: Arc<AppState>) {
     let start = std::time::Instant::now();
 
     // Run file indexing (blocking I/O) on a blocking thread
-    let docs = tokio::task::spawn_blocking(move || {
+    let mut docs = tokio::task::spawn_blocking(move || {
         crate::indexer::FileIndexer::new(search_root).index()
     })
     .await
     .unwrap_or_default();
+    for vfs_doc in crate::indexer::index_vfs_resources(&state.config.vfs_root) {
+        if let Some(existing) = docs.iter_mut().find(|d| d.id == vfs_doc.id) {
+            *existing = vfs_doc;
+        } else {
+            docs.push(vfs_doc);
+        }
+    }
 
     let doc_count = docs.len();
 
@@ -182,6 +189,66 @@ pub async fn boot_index(state: Arc<AppState>) {
         "[openkb] Indexed {doc_count} documents from {search_root_display} in {:?}",
         start.elapsed()
     );
+}
+
+/// Sync VFS resource documents into the FTS5/vector index (best-effort embeddings).
+pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
+    let docs = crate::indexer::index_vfs_resources(&config.vfs_root);
+    let Some(conn) = open_doc_db(&config.db_path, &config.embedding_model) else {
+        return Ok(0);
+    };
+    let fts = crate::fts5::FTS5Search::new("")?;
+    for doc in &docs {
+        fts.upsert(
+            &conn,
+            &doc.id,
+            &doc.content,
+            &doc.path,
+            doc.modified_at,
+            &doc.content_type,
+        )?;
+    }
+    let key = crate::config::resolve_api_key(&config.embedding_base_url);
+    let client = crate::semantic::OllamaEmbeddingClient::new(
+        &config.embedding_base_url,
+        &config.embedding_model,
+    )
+    .with_api_key(key);
+    let store = crate::vector_store::VectorStore::new(&config.embedding_model);
+    let semantic = crate::semantic::SemanticSearch::new(client, store);
+    let pairs: Vec<(String, String)> = docs
+        .iter()
+        .map(|d| (d.id.clone(), d.content.clone()))
+        .collect();
+    let pending = match semantic.pending_documents(&conn, &pairs) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[openkb] embedding cache check failed: {e}");
+            return Ok(docs.len());
+        }
+    };
+    for chunk in pending.chunks(crate::types::SEMANTIC_BATCH_SIZE) {
+        let texts: Vec<String> = chunk.iter().map(|(_, c)| c.clone()).collect();
+        let embeddings = match semantic.embed_batch(texts).await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("[openkb] embeddings skipped (service unavailable): {e}");
+                return Ok(docs.len());
+            }
+        };
+        let items: Vec<(String, String, Vec<f32>)> = chunk
+            .iter()
+            .zip(embeddings)
+            .filter(|(_, emb)| !emb.is_empty())
+            .map(|((id, content), emb)| (id.clone(), content.clone(), emb))
+            .collect();
+        if !items.is_empty() {
+            if let Err(e) = semantic.store_batch(&conn, &items) {
+                eprintln!("[openkb] embedding store failed: {e}");
+            }
+        }
+    }
+    Ok(docs.len())
 }
 
 /// Embed indexed documents into the vector cache (best-effort; degrades gracefully).
@@ -315,4 +382,41 @@ mod tests {
         assert!(state.bm25_ready.load(Ordering::Acquire));
         assert!(state.documents.lock().await.is_empty());
     }
+
+    #[tokio::test]
+    async fn boot_index_includes_vfs_resources() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = test_config(dir.path());
+        let resource_dir = config.vfs_root.join("resources");
+        std::fs::create_dir_all(&resource_dir).unwrap();
+        std::fs::write(resource_dir.join("note.md"), "vfs unique_token here").unwrap();
+        let state = Arc::new(AppState::new(config, MemoryBlockStore::in_memory().unwrap()));
+        boot_index(state.clone()).await;
+        let docs = state.documents.lock().await;
+        assert!(docs.values().any(|d| d.content.contains("vfs unique_token")));
+        let bm25 = state.bm25_index.lock().await;
+        let results = bm25.search(&["unique_token".to_string()], 5);
+        assert!(!results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_vfs_index_updates_fts5() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = test_config(dir.path());
+        config.embedding_base_url = "http://127.0.0.1:1/v1".to_string();
+        let resource_dir = config.vfs_root.join("resources");
+        std::fs::create_dir_all(&resource_dir).unwrap();
+        std::fs::write(resource_dir.join("a.md"), "synced unique_term").unwrap();
+        let n = sync_vfs_index(&config).await.unwrap();
+        assert_eq!(n, 1);
+        let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let fts = crate::fts5::FTS5Search::new("").unwrap();
+        let results = fts.search(&conn, "unique_term", 5).unwrap();
+        assert!(!results.is_empty(), "fts results empty");
+    }
+
 }

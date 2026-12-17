@@ -133,6 +133,24 @@ impl FileIndexer {
     }
 }
 
+/// Index text documents stored under `{vfs_root}/resources`.
+pub fn index_vfs_resources(vfs_root: &Path) -> Vec<Document> {
+    let resources = vfs_root.join("resources");
+    if !resources.is_dir() {
+        return Vec::new();
+    }
+    let idx = FileIndexer::new(resources);
+    let paths = idx.walk_directory();
+    let mut docs = Vec::new();
+    for path in paths {
+        if let Some(mut doc) = idx.build_document(&path) {
+            doc.id = make_doc_id(&path, vfs_root);
+            docs.push(doc);
+        }
+    }
+    docs
+}
+
 /// Generate a stable document ID from a file path relative to root.
 ///
 /// Uses base64 URL-safe encoding of the relative path, with trailing
