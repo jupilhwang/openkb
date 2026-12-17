@@ -21,10 +21,20 @@ pub struct Config {
     pub cache_dir: PathBuf,
     /// Root directory for the virtual filesystem (resources, skills, peers).
     pub vfs_root: PathBuf,
-    /// Embedding model name (e.g. "bge-m3:latest").
+    /// Embedding model name (e.g. "Qwen3-Embedding-0.6B-bf16").
     pub embedding_model: String,
     /// Base URL for the OpenAI-compatible embedding API.
     pub embedding_base_url: String,
+    /// Base URL for the rerank API.
+    pub rerank_base_url: String,
+    /// Reranker model name.
+    pub rerank_model: String,
+    /// Base URL for the query expansion chat API.
+    pub query_expansion_base_url: String,
+    /// Query expansion model name.
+    pub query_expansion_model: String,
+    /// Whether query expansion is enabled by default.
+    pub query_expansion_enabled: bool,
     /// Whether to use the reranker in hybrid search.
     pub use_reranker: bool,
     /// Maximum number of memory entries.
@@ -71,14 +81,31 @@ impl Config {
             }),
         );
 
-        let embedding_model =
-            env::var("EMBEDDING_MODEL").unwrap_or_else(|_| "bge-m3:latest".into());
+        let embedding_model = env::var("EMBEDDING_MODEL")
+            .unwrap_or_else(|_| "Qwen3-Embedding-0.6B-bf16".into());
 
-        let embedding_base_url =
-            env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "http://localhost:11434/v1".into());
+        let embedding_base_url = env::var("OPENKB_EMBEDDING_BASE_URL")
+            .or_else(|_| env::var("OPENAI_BASE_URL"))
+            .unwrap_or_else(|_| "http://127.0.0.1:8001/v1".into());
+
+        let rerank_base_url = env::var("OPENKB_RERANK_BASE_URL")
+            .unwrap_or_else(|_| embedding_base_url.clone());
+
+        let rerank_model = env::var("OPENKB_RERANK_MODEL")
+            .unwrap_or_else(|_| "Qwen3-Reranker-0.6B-4bit".into());
+
+        let query_expansion_base_url = env::var("OPENKB_QUERY_EXPANSION_BASE_URL")
+            .unwrap_or_else(|_| embedding_base_url.clone());
+
+        let query_expansion_model = env::var("OPENKB_QUERY_EXPANSION_MODEL")
+            .unwrap_or_else(|_| "qmd-query-expansion-1.7B-mlx-mixed-4-6".into());
+
+        let query_expansion_enabled = env::var("OPENKB_QUERY_EXPANSION")
+            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
 
         let use_reranker = env::var("SEARCH_RERANKER")
-            .map(|v| v.to_lowercase() == "true")
+            .map(|v| v.to_lowercase() != "false")
             .unwrap_or(true);
 
         let memory_max_entries = env::var("MEMORY_MAX_ENTRIES")
@@ -108,6 +135,11 @@ impl Config {
             vfs_root,
             embedding_model,
             embedding_base_url,
+            rerank_base_url,
+            rerank_model,
+            query_expansion_base_url,
+            query_expansion_model,
+            query_expansion_enabled,
             use_reranker,
             memory_max_entries,
             memory_max_bytes,
@@ -115,6 +147,45 @@ impl Config {
             maintenance_interval_minutes,
         }
     }
+}
+
+/// Whether a base URL points at this machine (safe to auto-read the local omlx key).
+pub fn url_is_local(base_url: &str) -> bool {
+    let rest = base_url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(base_url);
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// Read `auth.api_key` from an omlx settings JSON file.
+pub fn read_omlx_api_key(path: &std::path::Path) -> Option<String> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&data).ok()?;
+    json.get("auth")?
+        .get("api_key")?
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+}
+
+/// Resolve the bearer key for an LLM service base URL.
+///
+/// Env vars win; the local omlx key is only auto-read for local URLs.
+pub fn resolve_api_key(base_url: &str) -> Option<String> {
+    for key in ["OPENKB_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(v) = env::var(key) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    if !url_is_local(base_url) {
+        return None;
+    }
+    let home = env::var_os("HOME")?;
+    read_omlx_api_key(&std::path::PathBuf::from(home).join(".omlx/settings.json"))
 }
 
 /// Build the default database path: `~/.cache/openkb/index.sqlite`.
@@ -164,6 +235,12 @@ mod tests {
             "SEARCH_DB",
             "EMBEDDING_MODEL",
             "OPENAI_BASE_URL",
+            "OPENKB_EMBEDDING_BASE_URL",
+            "OPENKB_RERANK_BASE_URL",
+            "OPENKB_RERANK_MODEL",
+            "OPENKB_QUERY_EXPANSION_BASE_URL",
+            "OPENKB_QUERY_EXPANSION_MODEL",
+            "OPENKB_QUERY_EXPANSION",
             "SEARCH_RERANKER",
             "MEMORY_MAX_ENTRIES",
             "MEMORY_MAX_BYTES",
@@ -178,8 +255,15 @@ mod tests {
         }
 
         let cfg = Config::from_env();
-        assert_eq!(cfg.embedding_model, "bge-m3:latest");
-        assert_eq!(cfg.embedding_base_url, "http://localhost:11434/v1");
+        assert_eq!(cfg.embedding_model, "Qwen3-Embedding-0.6B-bf16");
+        assert_eq!(cfg.embedding_base_url, "http://127.0.0.1:8001/v1");
+        assert_eq!(cfg.rerank_base_url, "http://127.0.0.1:8001/v1");
+        assert_eq!(cfg.rerank_model, "Qwen3-Reranker-0.6B-4bit");
+        assert_eq!(
+            cfg.query_expansion_model,
+            "qmd-query-expansion-1.7B-mlx-mixed-4-6"
+        );
+        assert!(!cfg.query_expansion_enabled);
         assert!(cfg.use_reranker);
         assert_eq!(cfg.memory_max_entries, 2000);
         assert_eq!(cfg.memory_max_bytes, 10_485_760);
@@ -204,7 +288,11 @@ mod tests {
                 ("SEARCH_ROOT", "/tmp/test-root"),
                 ("SEARCH_DB", "/tmp/test.db"),
                 ("EMBEDDING_MODEL", "custom-model"),
-                ("OPENAI_BASE_URL", "http://example.com/v1"),
+                ("OPENKB_EMBEDDING_BASE_URL", "http://example.com/v1"),
+                ("OPENKB_RERANK_BASE_URL", "http://example.com/rerank"),
+                ("OPENKB_RERANK_MODEL", "custom-rerank"),
+                ("OPENKB_QUERY_EXPANSION_MODEL", "custom-expander"),
+                ("OPENKB_QUERY_EXPANSION", "true"),
                 ("SEARCH_RERANKER", "false"),
                 ("MEMORY_MAX_ENTRIES", "500"),
                 ("MEMORY_MAX_BYTES", "1024"),
@@ -217,6 +305,10 @@ mod tests {
                 assert_eq!(cfg.db_path, PathBuf::from("/tmp/test.db"));
                 assert_eq!(cfg.embedding_model, "custom-model");
                 assert_eq!(cfg.embedding_base_url, "http://example.com/v1");
+                assert_eq!(cfg.rerank_base_url, "http://example.com/rerank");
+                assert_eq!(cfg.rerank_model, "custom-rerank");
+                assert_eq!(cfg.query_expansion_model, "custom-expander");
+                assert!(cfg.query_expansion_enabled);
                 assert!(!cfg.use_reranker);
                 assert_eq!(cfg.memory_max_entries, 500);
                 assert_eq!(cfg.memory_max_bytes, 1024);
@@ -247,6 +339,22 @@ mod tests {
                 cfg.db_path.parent().map(PathBuf::from).unwrap()
             );
         });
+    }
+
+    #[test]
+    fn url_is_local_detects_loopback() {
+        assert!(url_is_local("http://127.0.0.1:8001/v1"));
+        assert!(url_is_local("http://localhost:11434/v1"));
+        assert!(!url_is_local("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn read_omlx_api_key_reads_nested_auth() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"auth":{"api_key":"sk-test"}}"#).unwrap();
+        assert_eq!(read_omlx_api_key(&path).as_deref(), Some("sk-test"));
+        assert!(read_omlx_api_key(&dir.path().join("missing.json")).is_none());
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub struct AppState {
     pub event_store: Option<Mutex<EventStore>>,
     /// Handle store for ctx_fetch and ctx_execute.
     pub handle_store: Option<Arc<dyn HandleStore>>,
+    /// Document index DB (FTS5 + vector cache) for hybrid search.
+    pub doc_db: Option<Arc<Mutex<rusqlite::Connection>>>,
 }
 
 impl AppState {
@@ -55,7 +57,14 @@ impl AppState {
             project_name,
             event_store: None,
             handle_store: None,
+            doc_db: None,
         }
+    }
+
+    /// Attach an opened document index DB (FTS5 + vector cache).
+    pub fn with_doc_db(mut self, conn: rusqlite::Connection) -> Self {
+        self.doc_db = Some(Arc::new(Mutex::new(conn)));
+        self
     }
 
     /// Create AppState with all optional stores configured.
@@ -82,6 +91,7 @@ impl AppState {
             project_name,
             event_store: Some(Mutex::new(event_store)),
             handle_store: Some(handle_store),
+            doc_db: None,
         }
     }
 }

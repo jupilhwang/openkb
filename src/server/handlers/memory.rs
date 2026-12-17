@@ -216,6 +216,7 @@ impl McpServer {
         self.search_memory(
             query,
             limit,
+            crate::memory_search::SearchMode::Hybrid,
             MemorySearchParams {
                 tags: params.tags.as_deref(),
                 min_importance: params.min_importance,

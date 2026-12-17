@@ -1,30 +1,40 @@
 //! Search subcommand — search documents and memory blocks.
 //!
-//! In CLI mode, only memory-collection search is supported (direct SQLite).
-//! Document and hybrid search require the MCP server.
+//! Memory ranking supports BM25, substring (FTS-like), hybrid RRF, and semantic
+//! fallback. Document search runs a local BM25 index over the configured search
+//! root (semantic/hybrid degrade gracefully).
 
 use clap::Args;
 use serde_json::json;
 
+use crate::bm25::BM25Search;
 use crate::cli::common;
 use crate::cli::formatter;
+use crate::config::Config;
+use crate::indexer::FileIndexer;
 use crate::memory_blocks::{ListFilters, MemoryBlock, MemoryBlockStore};
-use crate::types::PREVIEW_MAX_CHARS;
+use crate::memory_search::{rank_texts, SearchMode};
+use crate::tokenizer::tokenize;
+use crate::types::{Document, PREVIEW_MAX_CHARS, SNIPPET_MAX_LEN};
 
-/// Message shown when a server-only feature is requested via CLI.
-const SERVER_MODE_MSG: &str = "Document search requires MCP server mode. \
-     Run `openkb serve` to start the server, then use search via MCP client.";
-
-/// Arguments for the `search` subcommand.
+/// Args for the `search` subcommand.
 #[derive(Args, Debug)]
 pub struct SearchArgs {
+    /// Search query string (positional).
+    #[arg(index = 1)]
+    pub query_pos: Option<String>,
+
     /// Search query string.
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     pub query: String,
 
     /// Collection to search: "memory", "documents", or "all".
     #[arg(long, default_value = "memory")]
     pub collection: String,
+
+    /// Search mode: bm25, relevance, fts, semantic, hybrid (default), expanded.
+    #[arg(long, default_value = "hybrid")]
+    pub mode: String,
 
     /// Maximum number of results.
     #[arg(long, default_value = "5")]
@@ -43,19 +53,38 @@ pub struct SearchArgs {
     pub tags: Option<String>,
 }
 
-/// Execute the search subcommand.
-pub fn execute(args: &SearchArgs, json_output: bool) -> anyhow::Result<()> {
-    // Document/all collection requires server mode
-    if args.collection == "documents" || args.collection == "all" {
-        anyhow::bail!(
-            "--collection {} requires server mode. {}",
-            args.collection,
-            SERVER_MODE_MSG
-        );
+impl SearchArgs {
+    pub fn resolved_query(&self) -> &str {
+        if !self.query.is_empty() {
+            &self.query
+        } else {
+            self.query_pos.as_deref().unwrap_or("")
+        }
     }
 
+    pub fn parsed_mode(&self) -> SearchMode {
+        SearchMode::parse(&self.mode).unwrap_or(SearchMode::Hybrid)
+    }
+}
+
+/// Execute the search subcommand.
+pub fn execute(args: &SearchArgs, json_output: bool) -> anyhow::Result<()> {
+    if SearchMode::parse(&args.mode).is_none() {
+        anyhow::bail!(
+            "invalid --mode '{}': use bm25, relevance, fts, semantic, hybrid, or expanded",
+            args.mode
+        );
+    }
     let store = common::init_memory_store()?;
-    search_memory(&store, args, json_output)
+    match args.collection.as_str() {
+        "memory" => search_memory(&store, args, json_output),
+        "documents" => search_documents(&Config::from_env(), args, json_output),
+        "all" => {
+            search_documents(&Config::from_env(), args, json_output)?;
+            search_memory(&store, args, json_output)
+        }
+        other => anyhow::bail!("invalid collection '{other}': use memory, documents, or all"),
+    }
 }
 
 /// Execute with an externally-provided store (for testing).
@@ -66,20 +95,19 @@ pub fn execute_with_store(
 ) -> anyhow::Result<()> {
     if args.collection == "documents" || args.collection == "all" {
         anyhow::bail!(
-            "--collection {} requires server mode. {}",
-            args.collection,
-            SERVER_MODE_MSG
+            "--collection {} requires the top-level search command",
+            args.collection
         );
     }
     search_memory(store, args, json_output)
 }
 
-/// Perform substring search over memory blocks.
 fn search_memory(
     store: &MemoryBlockStore,
     args: &SearchArgs,
     json_output: bool,
 ) -> anyhow::Result<()> {
+    let query = args.resolved_query();
     let tags = common::parse_tags(args.tags.as_deref())?;
     let filters = ListFilters {
         scope: Some(args.scope.clone()),
@@ -90,18 +118,18 @@ fn search_memory(
     };
 
     let blocks = store.list_blocks(&filters)?;
-    let query_lower = args.query.to_lowercase();
-    let matched: Vec<&MemoryBlock> = blocks
+    let texts: Vec<String> = blocks
         .iter()
-        .filter(|b| {
-            b.content.to_lowercase().contains(&query_lower)
-                || b.label.to_lowercase().contains(&query_lower)
-        })
-        .take(args.limit)
+        .map(|b| format!("{} {} {}", b.label, b.description, b.content))
+        .collect();
+    let ranked = rank_texts(&texts, query, args.parsed_mode(), args.limit);
+    let matched: Vec<&MemoryBlock> = ranked
+        .iter()
+        .filter_map(|(idx, _)| blocks.get(*idx))
         .collect();
 
     if matched.is_empty() {
-        let msg = format!("No memory blocks matching '{}'", args.query);
+        let msg = format!("No memory blocks matching '{query}'");
         if json_output {
             formatter::print_json(&json!({"status": "ok", "result": msg}));
         } else {
@@ -139,6 +167,76 @@ fn search_memory(
     Ok(())
 }
 
+fn search_documents(config: &Config, args: &SearchArgs, json_output: bool) -> anyhow::Result<()> {
+    let query = args.resolved_query();
+    if query.trim().is_empty() {
+        anyhow::bail!("query is required (pass --query or a positional query)");
+    }
+    let docs = FileIndexer::new(config.search_root.clone()).index();
+    let mut bm25 = BM25Search::new();
+    for doc in &docs {
+        bm25.add_document(&doc.id, &tokenize(&doc.content));
+    }
+    let query_tokens = tokenize(query);
+    let ranked = bm25.search(&query_tokens, args.limit);
+    if ranked.is_empty() {
+        let msg = format!("No documents matching '{query}'");
+        if json_output {
+            formatter::print_json(&json!({"status": "ok", "result": msg}));
+        } else {
+            formatter::print_text(&msg);
+        }
+        return Ok(());
+    }
+    let by_id: std::collections::HashMap<&str, &Document> =
+        docs.iter().map(|d| (d.id.as_str(), d)).collect();
+    let results: Vec<(&Document, f64)> = ranked
+        .iter()
+        .filter_map(|r| by_id.get(r.id.as_str()).map(|d| (*d, r.score)))
+        .collect();
+
+    if json_output {
+        let items: Vec<serde_json::Value> = results
+            .iter()
+            .map(|(d, score)| {
+                json!({
+                    "id": d.id,
+                    "path": d.path,
+                    "score": score,
+                    "snippet": snippet(&d.content, query),
+                })
+            })
+            .collect();
+        formatter::print_json(&json!({"status": "ok", "result": items}));
+    } else {
+        let lines: Vec<String> = results
+            .iter()
+            .map(|(d, score)| {
+                format!(
+                    "- {} ({:.4}): {}",
+                    d.path,
+                    score,
+                    common::preview(&snippet(&d.content, query), PREVIEW_MAX_CHARS)
+                )
+            })
+            .collect();
+        formatter::print_text(&lines.join("\n"));
+    }
+    Ok(())
+}
+
+fn snippet(content: &str, query: &str) -> String {
+    let lower = content.to_lowercase();
+    for term in query.split_whitespace() {
+        if let Some(idx) = lower.find(&term.to_lowercase()) {
+            let start = content.floor_char_boundary(idx.saturating_sub(SNIPPET_MAX_LEN / 3));
+            let end = content.floor_char_boundary((start + SNIPPET_MAX_LEN).min(content.len()));
+            return content[start..end].to_string();
+        }
+    }
+    content[..content.len().min(SNIPPET_MAX_LEN)].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +244,19 @@ mod tests {
 
     fn test_store() -> MemoryBlockStore {
         MemoryBlockStore::in_memory().expect("in-memory store should work")
+    }
+
+    fn args(query: &str, collection: &str) -> SearchArgs {
+        SearchArgs {
+            query_pos: None,
+            query: query.to_string(),
+            collection: collection.to_string(),
+            mode: "hybrid".to_string(),
+            limit: 5,
+            scope: "all".to_string(),
+            project: None,
+            tags: None,
+        }
     }
 
     #[test]
@@ -166,74 +277,58 @@ mod tests {
             })
             .unwrap();
 
-        let args = SearchArgs {
-            query: "quick".to_string(),
-            collection: "memory".to_string(),
-            limit: 5,
-            scope: "all".to_string(),
-            project: None,
-            tags: None,
-        };
-        let result = execute_with_store(&store, &args, false);
-        assert!(result.is_ok());
+        let a = args("quick", "memory");
+        assert!(execute_with_store(&store, &a, false).is_ok());
     }
 
     #[test]
     fn search_memory_no_results() {
         let store = test_store();
-        let args = SearchArgs {
-            query: "nonexistent".to_string(),
-            collection: "memory".to_string(),
-            limit: 5,
-            scope: "all".to_string(),
-            project: None,
-            tags: None,
-        };
-        let result = execute_with_store(&store, &args, false);
-        assert!(result.is_ok());
+        let a = args("nonexistent", "memory");
+        assert!(execute_with_store(&store, &a, false).is_ok());
     }
 
     #[test]
-    fn search_documents_collection_fails() {
+    fn search_documents_collection_fails_with_store_only() {
         let store = test_store();
-        let args = SearchArgs {
-            query: "test".to_string(),
-            collection: "documents".to_string(),
-            limit: 5,
-            scope: "all".to_string(),
-            project: None,
-            tags: None,
-        };
-        let result = execute_with_store(&store, &args, false);
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("server mode"), "got: {err_msg}");
-    }
-
-    #[test]
-    fn search_all_collection_fails() {
-        let store = test_store();
-        let args = SearchArgs {
-            query: "test".to_string(),
-            collection: "all".to_string(),
-            limit: 5,
-            scope: "all".to_string(),
-            project: None,
-            tags: None,
-        };
-        let result = execute_with_store(&store, &args, false);
+        let a = args("test", "documents");
+        let result = execute_with_store(&store, &a, false);
         assert!(result.is_err());
     }
 
     #[test]
     fn search_default_collection_is_memory() {
-        // Verify the default via clap parsing
         use crate::cli::Cli;
         use clap::Parser;
         let cli = Cli::try_parse_from(["openkb", "search", "--query", "test"]).unwrap();
         match cli.command {
             crate::cli::Commands::Search(ref args) => {
                 assert_eq!(args.collection, "memory");
+                assert_eq!(args.resolved_query(), "test");
+            }
+            _ => panic!("expected Search"),
+        }
+    }
+
+    #[test]
+    fn search_accepts_positional_query_and_mode() {
+        use crate::cli::Cli;
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "openkb",
+            "search",
+            "hello world",
+            "--mode",
+            "bm25",
+            "--collection",
+            "documents",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::cli::Commands::Search(ref args) => {
+                assert_eq!(args.resolved_query(), "hello world");
+                assert_eq!(args.parsed_mode(), SearchMode::Bm25);
+                assert_eq!(args.collection, "documents");
             }
             _ => panic!("expected Search"),
         }
@@ -247,6 +342,7 @@ mod tests {
         match cli.command {
             crate::cli::Commands::Search(ref args) => {
                 assert_eq!(args.limit, 5);
+                assert_eq!(args.mode, "hybrid");
             }
             _ => panic!("expected Search"),
         }
@@ -267,12 +363,34 @@ mod tests {
 
         let filters = ListFilters::default();
         let blocks = store.list_blocks(&filters).unwrap();
-        let query_lower = "matching";
-        let matched: Vec<&MemoryBlock> = blocks
-            .iter()
-            .filter(|b| b.content.to_lowercase().contains(query_lower))
-            .take(3)
-            .collect();
-        assert_eq!(matched.len(), 3);
+        let texts: Vec<String> = blocks.iter().map(|b| b.content.clone()).collect();
+        let ranked = rank_texts(&texts, "matching", SearchMode::Hybrid, 3);
+        assert_eq!(ranked.len(), 3);
+    }
+
+    #[test]
+    fn documents_cli_search_uses_local_indexer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.md"), "rust hybrid search engine").unwrap();
+        let cfg = Config {
+            search_root: dir.path().to_path_buf(),
+            db_path: dir.path().join("index.sqlite"),
+            cache_dir: dir.path().to_path_buf(),
+            vfs_root: dir.path().join("vfs"),
+            embedding_model: "m".to_string(),
+            embedding_base_url: "http://127.0.0.1:1/v1".to_string(),
+            rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
+            rerank_model: "r".to_string(),
+            query_expansion_base_url: "http://127.0.0.1:1/v1".to_string(),
+            query_expansion_model: "e".to_string(),
+            query_expansion_enabled: false,
+            use_reranker: false,
+            memory_max_entries: 2000,
+            memory_max_bytes: 10_485_760,
+            memory_purge_grace_days: 30,
+            maintenance_interval_minutes: 30,
+        };
+        let a = args("hybrid", "documents");
+        assert!(search_documents(&cfg, &a, true).is_ok());
     }
 }

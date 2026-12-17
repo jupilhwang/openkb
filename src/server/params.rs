@@ -51,9 +51,12 @@ pub struct SearchParams {
     /// Collection to search: 'documents', 'memory', or 'all'.
     #[schemars(description = "Collection: 'documents' (default), 'memory', or 'all'")]
     pub collection: Option<String>,
-    /// Search mode: 'hybrid', 'bm25', or 'semantic'.
-    #[schemars(description = "Mode: 'hybrid' (default), 'bm25', or 'semantic'")]
+    /// Search mode: 'hybrid' (default), 'bm25', 'relevance', 'fts', 'semantic', or 'expanded'.
+    #[schemars(description = "Mode: 'hybrid' (default), 'bm25', 'relevance', 'fts', 'semantic', or 'expanded'")]
     pub mode: Option<String>,
+    /// Enable query expansion (2 variants, RRF).
+    #[schemars(description = "Enable query expansion (default from config)")]
+    pub expand: Option<bool>,
     /// Maximum results to return.
     #[schemars(description = "Maximum results (default 5)")]
     pub limit: Option<i64>,

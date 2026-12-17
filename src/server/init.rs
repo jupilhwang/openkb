@@ -84,12 +84,35 @@ pub fn init_app_state(config: Config) -> std::result::Result<Arc<AppState>, Open
     // Init handle store
     let handle_store = Arc::new(crate::ctx_fetch::InMemoryHandleStore::new());
 
-    Ok(Arc::new(AppState::with_stores(
-        config,
-        memory_store,
-        event_store,
-        handle_store,
-    )))
+    let doc_db = open_doc_db(&config.db_path, &config.embedding_model);
+    let mut state = AppState::with_stores(config, memory_store, event_store, handle_store);
+    if let Some(conn) = doc_db {
+        state = state.with_doc_db(conn);
+    }
+    Ok(Arc::new(state))
+}
+
+/// Open the document index DB and ensure FTS5 + vector tables exist.
+pub fn open_doc_db(db_path: &Path, embedding_model: &str) -> Option<rusqlite::Connection> {
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = rusqlite::Connection::open(db_path).ok()?;
+    if let Err(e) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+        eprintln!("[openkb] doc db busy_timeout failed: {e}");
+        return None;
+    }
+    let mut fts = crate::fts5::FTS5Search::new("").ok()?;
+    if let Err(e) = fts.init_tables(&conn) {
+        eprintln!("[openkb] FTS5 init failed: {e}");
+        return None;
+    }
+    let vectors = crate::vector_store::VectorStore::new(embedding_model);
+    if let Err(e) = vectors.init_tables(&conn) {
+        eprintln!("[openkb] vector table init failed: {e}");
+        return None;
+    }
+    Some(conn)
 }
 
 /// Perform boot-time document indexing and BM25 index construction.
@@ -100,9 +123,11 @@ pub fn init_app_state(config: Config) -> std::result::Result<Arc<AppState>, Open
 ///
 /// Used by tests to validate the indexing logic. The actual boot wiring
 /// is in `main.rs` (inlined in the `tokio::spawn` block).
-#[cfg(test)]
-pub(crate) async fn boot_index(state: Arc<AppState>) {
+/// Perform boot-time document indexing and BM25 + FTS5 index construction.
+pub async fn boot_index(state: Arc<AppState>) {
     let search_root = state.config.search_root.clone();
+    let search_root_display = search_root.display().to_string();
+    let start = std::time::Instant::now();
 
     // Run file indexing (blocking I/O) on a blocking thread
     let docs = tokio::task::spawn_blocking(move || {
@@ -112,7 +137,6 @@ pub(crate) async fn boot_index(state: Arc<AppState>) {
     .unwrap_or_default();
 
     let doc_count = docs.len();
-    let search_root_display = state.config.search_root.display().to_string();
 
     // Store documents and build BM25 index
     {
@@ -126,6 +150,26 @@ pub(crate) async fn boot_index(state: Arc<AppState>) {
         }
     }
 
+    // Populate FTS5 when a document DB is available
+    if let Some(db) = &state.doc_db {
+        let conn = db.lock().await;
+        if let Ok(fts) = crate::fts5::FTS5Search::new("") {
+            for doc in &docs {
+                if let Err(e) = fts.upsert(
+                    &conn,
+                    &doc.id,
+                    &doc.content,
+                    &doc.path,
+                    doc.modified_at,
+                    &doc.content_type,
+                ) {
+                    eprintln!("[openkb] FTS5 upsert failed for {}: {e}", doc.id);
+                    break;
+                }
+            }
+        }
+    }
+
     // Signal readiness
     state
         .indexing_complete
@@ -134,7 +178,69 @@ pub(crate) async fn boot_index(state: Arc<AppState>) {
         .bm25_ready
         .store(true, std::sync::atomic::Ordering::Release);
 
-    eprintln!("[openkb] Indexed {doc_count} documents from {search_root_display}");
+    eprintln!(
+        "[openkb] Indexed {doc_count} documents from {search_root_display} in {:?}",
+        start.elapsed()
+    );
+}
+
+/// Embed indexed documents into the vector cache (best-effort; degrades gracefully).
+pub async fn index_embeddings(state: Arc<AppState>) {
+    let Some(db) = state.doc_db.clone() else {
+        return;
+    };
+    let docs: Vec<(String, String)> = {
+        let map = state.documents.lock().await;
+        map.values().map(|d| (d.id.clone(), d.content.clone())).collect()
+    };
+    if docs.is_empty() {
+        return;
+    }
+    let key = crate::config::resolve_api_key(&state.config.embedding_base_url);
+    let client = crate::semantic::OllamaEmbeddingClient::new(
+        &state.config.embedding_base_url,
+        &state.config.embedding_model,
+    )
+    .with_api_key(key);
+    let store = crate::vector_store::VectorStore::new(&state.config.embedding_model);
+    let semantic = crate::semantic::SemanticSearch::new(client, store);
+    let pending = {
+        let conn = db.lock().await;
+        match semantic.pending_documents(&conn, &docs) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[openkb] Embedding cache check failed: {e}");
+                return;
+            }
+        }
+    };
+    let mut indexed = 0;
+    for chunk in pending.chunks(crate::types::SEMANTIC_BATCH_SIZE) {
+        let texts: Vec<String> = chunk.iter().map(|(_, c)| c.clone()).collect();
+        let embeddings = match semantic.embed_batch(texts).await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("[openkb] Embedding skipped (service unavailable): {e}");
+                return;
+            }
+        };
+        let items: Vec<(String, String, Vec<f32>)> = chunk
+            .iter()
+            .zip(embeddings)
+            .filter(|(_, emb)| !emb.is_empty())
+            .map(|((id, content), emb)| (id.clone(), content.clone(), emb))
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let conn = db.lock().await;
+        if let Err(e) = semantic.store_batch(&conn, &items) {
+            eprintln!("[openkb] Embedding store failed: {e}");
+            return;
+        }
+        indexed += items.len();
+    }
+    eprintln!("[openkb] Embedded {indexed} documents");
 }
 
 #[cfg(test)]
@@ -150,6 +256,11 @@ mod tests {
             vfs_root: dir.join("vfs"),
             embedding_model: "test-model".to_string(),
             embedding_base_url: "http://localhost:11434/v1".to_string(),
+            rerank_base_url: "http://localhost:11434/v1".to_string(),
+            rerank_model: "test-rerank".to_string(),
+            query_expansion_base_url: "http://localhost:11434/v1".to_string(),
+            query_expansion_model: "test-expand".to_string(),
+            query_expansion_enabled: false,
             use_reranker: false,
             memory_max_entries: 2000,
             memory_max_bytes: 10_485_760,

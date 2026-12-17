@@ -24,11 +24,12 @@ pub trait EmbeddingClient: Send + Sync {
 pub struct OllamaEmbeddingClient {
     base_url: String,
     model: String,
+    api_key: Option<String>,
     client: reqwest::Client,
 }
 
 impl OllamaEmbeddingClient {
-    /// Create a new client pointing at the given Ollama base URL.
+    /// Create a new client pointing at the given Ollama/OpenAI-compatible base URL.
     pub fn new(base_url: &str, model: &str) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(EMBEDDING_TIMEOUT_SECS))
@@ -38,8 +39,15 @@ impl OllamaEmbeddingClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
+            api_key: None,
             client,
         }
+    }
+
+    /// Attach an optional bearer token.
+    pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key;
+        self
     }
 }
 
@@ -51,10 +59,11 @@ impl EmbeddingClient for OllamaEmbeddingClient {
             "input": texts,
         });
 
-        let resp = self
-            .client
-            .post(&url)
-            .json(&body)
+        let mut request = self.client.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| OpenkbError::Embedding(format!("HTTP request failed: {e}")))?;
@@ -107,6 +116,37 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
         }
     }
 
+    /// Documents whose cached embedding is missing or stale.
+    pub fn pending_documents(
+        &self,
+        conn: &rusqlite::Connection,
+        documents: &[(String, String)],
+    ) -> Result<Vec<(String, String)>> {
+        let mut uncached = Vec::new();
+        for (doc_id, content) in documents {
+            let truncated = truncate_content(content);
+            if self.store.is_cache_valid(conn, doc_id, &truncated)? {
+                continue;
+            }
+            uncached.push((doc_id.clone(), truncated));
+        }
+        Ok(uncached)
+    }
+
+    /// Embed a batch of texts with the configured embedding client.
+    pub async fn embed_batch(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+        self.client.embed(texts).await
+    }
+
+    /// Persist a batch of embeddings into the vector store.
+    pub fn store_batch(
+        &self,
+        conn: &rusqlite::Connection,
+        items: &[(String, String, Vec<f32>)],
+    ) -> Result<()> {
+        self.store.store_batch(conn, items)
+    }
+
     /// Index a batch of documents, skipping those with valid cache entries.
     ///
     /// Documents are embedded in batches of `SEMANTIC_BATCH_SIZE` and stored
@@ -116,17 +156,8 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
         conn: &rusqlite::Connection,
         documents: &[(String, String)], // (doc_id, content)
     ) -> Result<()> {
-        // Filter out cached documents
-        let mut uncached: Vec<(String, String)> = Vec::new();
-        for (doc_id, content) in documents {
-            let truncated = truncate_content(content);
-            if self.store.is_cache_valid(conn, doc_id, &truncated)? {
-                continue;
-            }
-            uncached.push((doc_id.clone(), truncated));
-        }
+        let uncached = self.pending_documents(conn, documents)?;
 
-        // Batch embed uncached documents
         for chunk in uncached.chunks(SEMANTIC_BATCH_SIZE) {
             let texts: Vec<String> = chunk.iter().map(|(_, content)| content.clone()).collect();
             let embeddings = match self.client.embed(texts).await {
@@ -151,6 +182,37 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
         Ok(())
     }
 
+    /// Embed a single query string; returns None on failure.
+    pub async fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+        match self.client.embed(vec![query.to_string()]).await {
+            Ok(embs) if !embs.is_empty() && !embs[0].is_empty() => Some(embs[0].clone()),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("Query embedding failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// Search the vector store with a precomputed query embedding.
+    pub fn search_with_embedding(
+        &self,
+        conn: &rusqlite::Connection,
+        query_emb: &[f32],
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let results = self.store.search(conn, query_emb, limit)?;
+        Ok(results
+            .into_iter()
+            .map(|(doc_id, similarity)| SearchResult {
+                id: doc_id,
+                score: similarity,
+                content: String::new(),
+                path: String::new(),
+            })
+            .collect())
+    }
+
     /// Search for documents similar to the query.
     ///
     /// Embeds the query, then searches the vector store. Score is
@@ -161,25 +223,10 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
-        let query_emb = match self.client.embed(vec![query.to_string()]).await {
-            Ok(embs) if !embs.is_empty() && !embs[0].is_empty() => embs[0].clone(),
-            Ok(_) => return Ok(Vec::new()),
-            Err(e) => {
-                tracing::warn!("Query embedding failed: {e}");
-                return Ok(Vec::new());
-            }
+        let Some(query_emb) = self.embed_query(query).await else {
+            return Ok(Vec::new());
         };
-
-        let results = self.store.search(conn, &query_emb, limit)?;
-        Ok(results
-            .into_iter()
-            .map(|(doc_id, similarity)| SearchResult {
-                id: doc_id,
-                score: similarity,
-                content: String::new(),
-                path: String::new(),
-            })
-            .collect())
+        self.search_with_embedding(conn, &query_emb, limit)
     }
 }
 
@@ -263,6 +310,61 @@ mod tests {
         let content = "a".repeat(5000);
         let truncated = truncate_content(&content);
         assert_eq!(truncated.len(), SEMANTIC_MAX_CONTENT_CHARS);
+    }
+
+    #[tokio::test]
+    async fn embedding_client_sends_bearer_auth_and_parses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"data":[{"embedding":[0.1,0.2]}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            req
+        });
+        let client = OllamaEmbeddingClient::new(&format!("http://{addr}/v1"), "m")
+            .with_api_key(Some("secret".into()));
+        let out = client.embed(vec!["hello".into()]).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert!((out[0][0] - 0.1).abs() < 1e-6);
+        let req = handle.await.unwrap();
+        assert!(
+            req.to_lowercase().contains("authorization: bearer secret"),
+            "req: {req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedding_client_errors_on_401() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+        let client = OllamaEmbeddingClient::new(&format!("http://{addr}/v1"), "m");
+        assert!(client.embed(vec!["hello".into()]).await.is_err());
     }
 
     #[tokio::test]

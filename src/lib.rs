@@ -57,5 +57,6 @@ pub mod vfs;
 pub mod resources;
 pub mod skills;
 pub mod peers;
+pub mod memory_search;
 
 pub use envelope::{Envelope, EnvelopeKind, Origin, Payload};

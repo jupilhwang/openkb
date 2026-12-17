@@ -29,7 +29,10 @@ pub use format::{
     format_matched_blocks, format_memory_block, format_memory_block_with_decay,
     format_related_to, preview, status,
 };
-pub use init::{init_app_state, migrate_cache_dir, seed_default_blocks};
+pub use init::{
+    boot_index, index_embeddings, init_app_state, migrate_cache_dir, open_doc_db,
+    seed_default_blocks,
+};
 pub use params::{
     CtxExecuteParams, CtxFetchParams, MemoryParams, SearchParams,
     SystemParams, WorkspaceParams,
@@ -163,6 +166,11 @@ mod tests {
             vfs_root: dir.join("vfs"),
             embedding_model: "test-model".to_string(),
             embedding_base_url: "http://localhost:11434/v1".to_string(),
+            rerank_base_url: "http://localhost:11434/v1".to_string(),
+            rerank_model: "test-rerank".to_string(),
+            query_expansion_base_url: "http://localhost:11434/v1".to_string(),
+            query_expansion_model: "test-expand".to_string(),
+            query_expansion_enabled: false,
             use_reranker: false,
             memory_max_entries: 2000,
             memory_max_bytes: 10_485_760,
@@ -391,6 +399,7 @@ mod tests {
                 decay_aware: None,
                 path_excludes: None,
                 project: None,
+                expand: None,
             })
             .await;
         assert!(
@@ -417,6 +426,7 @@ mod tests {
                 decay_aware: None,
                 path_excludes: None,
                 project: None,
+                expand: None,
             })
             .await;
         assert!(
@@ -909,6 +919,7 @@ mod tests {
                 decay_aware: None,
                 path_excludes: None,
                 project: None,
+                expand: None,
             })
             .await;
         assert!(
@@ -954,6 +965,7 @@ mod tests {
                 decay_aware: None,
                 path_excludes: None,
                 project: None,
+                expand: None,
             })
             .await;
         assert!(
@@ -1021,6 +1033,7 @@ mod tests {
                 decay_aware: None,
                 path_excludes: None,
                 project: None,
+                expand: None,
             })
             .await;
         assert!(

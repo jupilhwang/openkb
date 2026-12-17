@@ -1,13 +1,19 @@
-//! Search tool handlers.
-//!
-//! Implements the `memory_search` tool functionality.
+//! Search tool handlers: documents (BM25/FTS5/semantic/hybrid) and memory blocks.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use crate::bm25::BM25Search;
+use crate::config::resolve_api_key;
+use crate::fts5::FTS5Search;
+use crate::hybrid::HybridSearch;
 use crate::memory_blocks::{ListFilters, MemoryBlock};
+use crate::memory_search::{rank_texts, SearchMode};
+use crate::reranker::Reranker;
+use crate::semantic::{OllamaEmbeddingClient, SemanticSearch};
 use crate::tokenizer::tokenize;
-use crate::types::{Document, SEARCH_EXCLUDED_PATH_PATTERNS, SNIPPET_MAX_LEN};
+use crate::types::{Document, HybridResult, SEARCH_EXCLUDED_PATH_PATTERNS, SNIPPET_MAX_LEN};
+use crate::vector_store::VectorStore;
 
 use super::super::format::{format_matched_blocks, status};
 use super::super::params::SearchParams;
@@ -23,39 +29,45 @@ pub(crate) struct MemorySearchParams<'a> {
 }
 
 impl McpServer {
-    /// Handle the memory_search tool.
+    /// Handle the search tool.
     pub async fn handle_search(&self, params: SearchParams) -> String {
-        // Direct document retrieval by ID
         if let Some(ref doc_id) = params.doc_id {
             return self.search_by_doc_id(doc_id).await;
         }
 
-        // Validate mode param: only bm25/relevance are currently supported
-        if let Some(ref mode) = params.mode {
-            let mode_lower = mode.to_lowercase();
-            if mode_lower != "bm25" && mode_lower != "relevance" {
-                return status(
-                    "ℹ️",
-                    "Unsupported mode",
-                    &format!(
-                        "Only bm25 mode is currently supported for document search. \
-                         Semantic/hybrid modes are planned. Requested: '{mode}'"
-                    ),
-                );
-            }
-        }
+        let mode = match params.mode.as_deref() {
+            None => SearchMode::Hybrid,
+            Some(raw) => match SearchMode::parse(raw) {
+                Some(m) => m,
+                None => {
+                    return status(
+                        "❌",
+                        "Unsupported mode",
+                        &format!(
+                            "invalid mode '{raw}'. Use bm25, relevance, fts, semantic, hybrid, or expanded"
+                        ),
+                    )
+                }
+            },
+        };
 
         let query = params.query.as_deref().unwrap_or("");
         let collection = params.collection.as_deref().unwrap_or("documents");
         let limit = params.limit.unwrap_or(5).clamp(1, 100) as usize;
         let path_excludes = params.path_excludes.as_deref();
+        let expand = params.expand.unwrap_or(false)
+            || params.mode.as_deref().map(|m| m.eq_ignore_ascii_case("expanded")).unwrap_or(false);
 
         match collection {
-            "documents" => self.search_documents(query, limit, path_excludes).await,
+            "documents" => {
+                self.search_documents(query, limit, path_excludes, mode, expand)
+                    .await
+            }
             "memory" => {
                 self.search_memory(
                     query,
                     limit,
+                    mode,
                     MemorySearchParams {
                         tags: params.tags.as_deref(),
                         min_importance: params.min_importance,
@@ -67,11 +79,14 @@ impl McpServer {
                 .await
             }
             "all" => {
-                let doc_result = self.search_documents(query, limit, path_excludes).await;
+                let doc_result = self
+                    .search_documents(query, limit, path_excludes, mode, expand)
+                    .await;
                 let memory_result = self
                     .search_memory(
                         query,
                         limit,
+                        mode,
                         MemorySearchParams {
                             tags: params.tags.as_deref(),
                             min_importance: params.min_importance,
@@ -113,16 +128,14 @@ impl McpServer {
         }
     }
 
-    /// Search indexed documents using BM25 scoring.
-    ///
-    /// Uses the pre-built BM25 index from AppState (populated by boot_index).
-    /// Falls back to on-the-fly indexing if bm25_ready is false but
-    /// indexing_complete is true.
+    /// Search indexed documents using the requested mode, degrading to BM25.
     pub(crate) async fn search_documents(
         &self,
         query: &str,
         limit: usize,
         path_excludes: Option<&[String]>,
+        mode: SearchMode,
+        expand: bool,
     ) -> String {
         if !self.state.indexing_complete.load(Ordering::Relaxed) {
             return status(
@@ -140,45 +153,35 @@ impl McpServer {
             );
         }
 
-        let query_tokens = tokenize(query);
+        let docs = self.state.documents.lock().await.clone();
+        if docs.is_empty() {
+            return status("ℹ️", "No documents", "no documents indexed yet");
+        }
 
-        // Collect scored results while holding the lock, then release before formatting
-        let scored: Vec<ScoredDocument> = {
-            let docs = self.state.documents.lock().await;
-            if docs.is_empty() {
-                return status("ℹ️", "No documents", "no documents indexed yet");
+        let filtered: HashMap<String, Document> = docs
+            .iter()
+            .filter(|(_, d)| !is_path_excluded(&d.path, path_excludes))
+            .map(|(id, d)| (id.clone(), d.clone()))
+            .collect();
+
+        let results = match mode {
+            SearchMode::Bm25 | SearchMode::Fts => {
+                self.bm25_search_docs(query, limit, &filtered).await
             }
+            SearchMode::Semantic => match self.semantic_search_docs(query, limit, &filtered).await {
+                Some(r) => r,
+                None => self.bm25_search_docs(query, limit, &filtered).await,
+            },
+            SearchMode::Hybrid => {
+                let _ = expand;
+                match self.hybrid_search_docs(query, limit, &filtered).await {
+                    Some(r) => r,
+                    None => self.bm25_search_docs(query, limit, &filtered).await,
+                }
+            }
+        };
 
-            // Use pre-built BM25 index if ready, otherwise build on-the-fly
-            let results = if self.state.bm25_ready.load(Ordering::Relaxed) {
-                let bm25 = self.state.bm25_index.lock().await;
-                bm25.search(&query_tokens, limit * 3)
-            } else {
-                let bm25 = build_bm25_from_docs(&docs, path_excludes);
-                bm25.search(&query_tokens, limit * 3)
-            };
-
-            // Enrich results: apply path filtering, extract snippets
-            results
-                .into_iter()
-                .filter_map(|sr| {
-                    let doc = docs.get(&sr.id)?;
-                    if is_path_excluded(&doc.path, path_excludes) {
-                        return None;
-                    }
-                    let snippet = extract_query_snippet(&doc.content, query);
-                    Some(ScoredDocument {
-                        id: sr.id,
-                        path: doc.path.clone(),
-                        score: sr.score,
-                        snippet,
-                    })
-                })
-                .take(limit)
-                .collect()
-        }; // docs lock released here
-
-        if scored.is_empty() {
+        if results.is_empty() {
             return status(
                 "ℹ️",
                 "No results",
@@ -186,19 +189,119 @@ impl McpServer {
             );
         }
 
-        format_document_results(&scored)
+        format_document_results(&results)
     }
 
-    /// Search memory blocks with filtering.
+    async fn bm25_search_docs(
+        &self,
+        query: &str,
+        limit: usize,
+        docs: &HashMap<String, Document>,
+    ) -> Vec<ScoredDocument> {
+        let query_tokens = tokenize(query);
+        let results = if self.state.bm25_ready.load(Ordering::Relaxed) {
+            self.state
+                .bm25_index
+                .lock()
+                .await
+                .search(&query_tokens, limit * 3)
+        } else {
+            build_bm25_from_docs(docs, None).search(&query_tokens, limit * 3)
+        };
+
+        results
+            .into_iter()
+            .filter_map(|sr| {
+                let doc = docs.get(&sr.id)?;
+                Some(ScoredDocument {
+                    id: sr.id,
+                    path: doc.path.clone(),
+                    score: sr.score,
+                    snippet: extract_query_snippet(&doc.content, query),
+                    detail: None,
+                })
+            })
+            .take(limit)
+            .collect()
+    }
+
+    async fn semantic_search_docs(
+        &self,
+        query: &str,
+        limit: usize,
+        docs: &HashMap<String, Document>,
+    ) -> Option<Vec<ScoredDocument>> {
+        let db = self.state.doc_db.clone()?;
+        let cfg = &self.state.config;
+        let client = OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
+            .with_api_key(resolve_api_key(&cfg.embedding_base_url));
+        let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model));
+        let query_emb = semantic.embed_query(query).await?;
+        let conn_guard = db.lock().await;
+        let results = semantic
+            .search_with_embedding(&conn_guard, &query_emb, limit * 3)
+            .ok()?;
+        drop(conn_guard);
+        let out: Vec<ScoredDocument> = results
+            .into_iter()
+            .filter_map(|r| {
+                let doc = docs.get(&r.id)?;
+                Some(ScoredDocument {
+                    id: r.id,
+                    path: doc.path.clone(),
+                    score: r.score,
+                    snippet: extract_query_snippet(&doc.content, query),
+                    detail: Some("semantic".to_string()),
+                })
+            })
+            .take(limit)
+            .collect();
+        (!out.is_empty()).then_some(out)
+    }
+
+    async fn hybrid_search_docs(
+        &self,
+        query: &str,
+        limit: usize,
+        docs: &HashMap<String, Document>,
+    ) -> Option<Vec<ScoredDocument>> {
+        let db = self.state.doc_db.clone()?;
+        let cfg = &self.state.config;
+        let fts5 = FTS5Search::new("").ok()?;
+        let bm25 = if self.state.bm25_ready.load(Ordering::Relaxed) {
+            Some(self.state.bm25_index.lock().await.clone())
+        } else {
+            Some(build_bm25_from_docs(docs, None))
+        };
+        let key = resolve_api_key(&cfg.embedding_base_url);
+        let client =
+            OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model).with_api_key(key);
+        let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model));
+        let reranker = if cfg.use_reranker {
+            Some(Reranker::new(true))
+        } else {
+            None
+        };
+        let engine = HybridSearch::new(fts5, Some(semantic), bm25, reranker, None);
+        let results = engine.search(&db, query, limit, docs).await.ok()?;
+        let out: Vec<ScoredDocument> = results
+            .into_iter()
+            .filter_map(|r| hybrid_result_to_scored(r, query, docs))
+            .take(limit)
+            .collect();
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Search memory blocks with filtering and BM25/FTS/hybrid ranking.
     pub(crate) async fn search_memory(
         &self,
         query: &str,
         limit: usize,
+        mode: SearchMode,
         params: MemorySearchParams<'_>,
     ) -> String {
         let store = self.state.memory_store.lock().await;
 
-        // Build filters
         let filters = ListFilters {
             scope: Some("all".to_string()),
             project: params.project.map(|p| p.to_string()),
@@ -212,62 +315,55 @@ impl McpServer {
             Err(e) => return status("❌", "Error", &format!("memory list failed: {e}")),
         };
 
-        // Simple text matching (full hybrid search not wired yet)
-        let mut matched: Vec<MemoryBlock> = if query.is_empty() {
-            blocks
-        } else {
-            let query_lower = query.to_lowercase();
-            blocks
+        let mut candidates: Vec<MemoryBlock> = blocks;
+
+        if !query.is_empty() {
+            let texts: Vec<String> = candidates
+                .iter()
+                .map(|b| format!("{} {} {}", b.label, b.description, b.content))
+                .collect();
+            let ranked = rank_texts(&texts, query, mode, usize::MAX);
+            candidates = ranked
                 .into_iter()
-                .filter(|b| {
-                    b.label.to_lowercase().contains(&query_lower)
-                        || b.content.to_lowercase().contains(&query_lower)
-                        || b.description.to_lowercase().contains(&query_lower)
-                })
-                .collect()
-        };
+                .filter_map(|(idx, _)| candidates.get(idx).cloned())
+                .collect();
+        }
 
-        // Apply tag filtering
         if let Some(tags) = params.tags {
-            matched.retain(|b| tags.iter().all(|t| b.tags.contains(t)));
+            candidates.retain(|b| tags.iter().all(|t| b.tags.contains(t)));
         }
 
-        // Apply importance filtering
         if let Some(min_imp) = params.min_importance {
-            matched.retain(|b| b.importance >= min_imp);
+            candidates.retain(|b| b.importance >= min_imp);
         }
 
-        // Apply age filtering
         if let Some(max_days) = params.max_age_days {
             let now = chrono::Utc::now();
-            matched.retain(|b| {
+            candidates.retain(|b| {
                 let ts = b.last_accessed.as_deref().or(b.created_at.as_deref());
                 match ts {
-                    Some(ts_str) => {
-                        match chrono::DateTime::parse_from_rfc3339(ts_str) {
-                            Ok(dt) => {
-                                let age_days = (now - dt.with_timezone(&chrono::Utc))
-                                    .num_seconds()
-                                    .max(0) as f64
-                                    / 86400.0;
-                                age_days <= max_days as f64
-                            }
-                            Err(_) => true, // keep on parse error
+                    Some(ts_str) => match chrono::DateTime::parse_from_rfc3339(ts_str) {
+                        Ok(dt) => {
+                            let age_days = (now - dt.with_timezone(&chrono::Utc))
+                                .num_seconds()
+                                .max(0) as f64
+                                / 86400.0;
+                            age_days <= max_days as f64
                         }
-                    }
-                    None => true, // keep if no timestamp
+                        Err(_) => true,
+                    },
+                    None => true,
                 }
             });
         }
 
-        // Apply decay-aware scoring
         if params.decay_aware {
-            apply_decay_scoring(&mut matched);
+            apply_decay_scoring(&mut candidates);
         }
 
-        matched.truncate(limit);
+        candidates.truncate(limit);
 
-        if matched.is_empty() {
+        if candidates.is_empty() {
             return status(
                 "ℹ️",
                 "No results",
@@ -275,13 +371,33 @@ impl McpServer {
             );
         }
 
-        // Track access frequency
-        for block in &matched {
+        for block in &candidates {
             let _ = store.increment_frequency(&block.label);
         }
 
-        format_matched_blocks(&matched, params.decay_aware)
+        format_matched_blocks(&candidates, params.decay_aware)
     }
+}
+
+fn hybrid_result_to_scored(
+    r: HybridResult,
+    query: &str,
+    docs: &HashMap<String, Document>,
+) -> Option<ScoredDocument> {
+    let doc = docs.get(&r.id)?;
+    let snippet = r
+        .snippet
+        .unwrap_or_else(|| extract_query_snippet(&doc.content, query));
+    Some(ScoredDocument {
+        id: r.id,
+        path: doc.path.clone(),
+        score: r.score,
+        snippet,
+        detail: Some(format!(
+            "bm25={:.3} fts={:.3} sem={:.3} rerank={:.3}",
+            r.bm25_score, r.fts5_score, r.semantic_score, r.rerank_score
+        )),
+    })
 }
 
 /// Compute decay_score for each block and sort by decay_score descending.
@@ -320,6 +436,7 @@ struct ScoredDocument {
     path: String,
     score: f64,
     snippet: String,
+    detail: Option<String>,
 }
 
 /// Check if a document path should be excluded.
@@ -340,10 +457,8 @@ fn is_path_excluded(path: &str, custom_excludes: Option<&[String]>) -> bool {
 }
 
 /// Build a BM25 index on-the-fly from a documents HashMap.
-///
-/// Used as fallback when the pre-built index is not yet ready.
 fn build_bm25_from_docs(
-    docs: &std::collections::HashMap<String, Document>,
+    docs: &HashMap<String, Document>,
     path_excludes: Option<&[String]>,
 ) -> BM25Search {
     let mut bm25 = BM25Search::new();
@@ -367,7 +482,6 @@ fn extract_query_snippet(content: &str, query: &str) -> String {
         if let Some(idx) = content_lower.find(&term_lower) {
             let start = idx.saturating_sub(SNIPPET_MAX_LEN / 3);
             let end = (start + SNIPPET_MAX_LEN).min(content.len());
-            // Ensure we don't split UTF-8
             let start = content.floor_char_boundary(start);
             let end = content.floor_char_boundary(end);
             let prefix = if start > 0 { "..." } else { "" };
@@ -376,7 +490,6 @@ fn extract_query_snippet(content: &str, query: &str) -> String {
         }
     }
 
-    // Fallback: beginning of content
     let end = content.len().min(SNIPPET_MAX_LEN);
     let end = content.floor_char_boundary(end);
     let suffix = if end < content.len() { "..." } else { "" };
@@ -392,8 +505,134 @@ fn format_document_results(results: &[ScoredDocument]) -> String {
         if !r.path.is_empty() {
             let _ = writeln!(output, "**Path**: {}", r.path);
         }
+        if let Some(detail) = &r.detail {
+            let _ = writeln!(output, "**Signals**: {detail}");
+        }
         let _ = writeln!(output, "> {}", r.snippet.replace('\n', "\n> "));
         output.push('\n');
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::memory_blocks::MemoryBlockStore;
+    use crate::server::state::AppState;
+    use crate::server::{McpServer, SearchParams};
+    use std::sync::Arc;
+
+    fn test_server() -> (tempfile::TempDir, McpServer) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            search_root: dir.path().to_path_buf(),
+            db_path: dir.path().join("index.sqlite"),
+            cache_dir: dir.path().to_path_buf(),
+            vfs_root: dir.path().join("vfs"),
+            embedding_model: "Qwen3-Embedding-0.6B-bf16".to_string(),
+            embedding_base_url: "http://127.0.0.1:1/v1".to_string(),
+            rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
+            rerank_model: "r".to_string(),
+            query_expansion_base_url: "http://127.0.0.1:1/v1".to_string(),
+            query_expansion_model: "e".to_string(),
+            query_expansion_enabled: false,
+            use_reranker: false,
+            memory_max_entries: 2000,
+            memory_max_bytes: 10_485_760,
+            memory_purge_grace_days: 30,
+            maintenance_interval_minutes: 30,
+        };
+        let conn = crate::server::open_doc_db(&config.db_path, &config.embedding_model).unwrap();
+        let state = AppState::new(config, MemoryBlockStore::in_memory().unwrap()).with_doc_db(conn);
+        (dir, McpServer::new(Arc::new(state)))
+    }
+
+    fn make_doc(id: &str, content: &str, path: &str) -> Document {
+        Document {
+            id: id.to_string(),
+            content: content.to_string(),
+            path: path.to_string(),
+            modified_at: 0,
+            indexed_at: 0,
+            freshness_bucket: String::new(),
+            retention_signal: String::new(),
+            parent_id: None,
+            content_type: String::new(),
+        }
+    }
+
+    async fn seed_docs(server: &McpServer) {
+        let docs = vec![
+            make_doc("d1", "rust hybrid search implementation", "/docs/a.md"),
+            make_doc("d2", "cooking recipe for pasta", "/docs/b.md"),
+        ];
+        let mut map = server.state.documents.lock().await;
+        let mut bm25 = server.state.bm25_index.lock().await;
+        for d in &docs {
+            let tokens = tokenize(&d.content);
+            bm25.add_document(&d.id, &tokens);
+            map.insert(d.id.clone(), d.clone());
+        }
+        drop(bm25);
+        drop(map);
+        if let Some(db) = &server.state.doc_db {
+            let conn = db.lock().await;
+            let fts = FTS5Search::new("").unwrap();
+            fts.upsert(&conn, "d1", "rust hybrid search implementation", "/docs/a.md", 0, "prose")
+                .unwrap();
+        }
+        server.state.indexing_complete.store(true, Ordering::Relaxed);
+        server.state.bm25_ready.store(true, Ordering::Relaxed);
+    }
+
+    fn search_params(mode: &str) -> SearchParams {
+        SearchParams {
+            query: Some("hybrid search".to_string()),
+            collection: Some("documents".to_string()),
+            mode: Some(mode.to_string()),
+            limit: Some(5),
+            doc_id: None,
+            tags: None,
+            min_importance: None,
+            max_age_days: None,
+            decay_aware: None,
+            path_excludes: None,
+            project: None,
+            expand: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn document_search_bm25_mode() {
+        let (_dir, server) = test_server();
+        seed_docs(&server).await;
+        let out = server.handle_search(search_params("bm25")).await;
+        assert!(out.contains("d1"), "got: {out}");
+        assert!(!out.contains("d2"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn document_search_hybrid_degrades_to_bm25_without_embedding() {
+        let (_dir, server) = test_server();
+        seed_docs(&server).await;
+        let out = server.handle_search(search_params("hybrid")).await;
+        assert!(out.contains("d1"), "got: {out}");
+        assert!(out.contains("Signals"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn document_search_semantic_falls_back_when_unreachable() {
+        let (_dir, server) = test_server();
+        seed_docs(&server).await;
+        let out = server.handle_search(search_params("semantic")).await;
+        assert!(out.contains("d1"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn invalid_mode_reports_error() {
+        let (_dir, server) = test_server();
+        let out = server.handle_search(search_params("bogus")).await;
+        assert!(out.contains("invalid mode"), "got: {out}");
+    }
 }

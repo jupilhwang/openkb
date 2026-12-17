@@ -42,7 +42,7 @@ impl HybridSearch {
     /// Search with optional fuzzy correction fallback.
     pub async fn search(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &std::sync::Arc<tokio::sync::Mutex<rusqlite::Connection>>,
         query: &str,
         limit: usize,
         documents: &HashMap<String, Document>,
@@ -64,15 +64,18 @@ impl HybridSearch {
     /// Core search: BM25+FTS5+semantic → RRF → proximity → rerank → snippets.
     async fn execute_search(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &std::sync::Arc<tokio::sync::Mutex<rusqlite::Connection>>,
         query: &str,
         limit: usize,
         documents: &HashMap<String, Document>,
     ) -> Result<Vec<HybridResult>> {
         let n = (limit * 10).clamp(50, 200);
 
-        // FTS5 search (synchronous)
-        let fts5_results = self.fts5.search(conn, query, n)?;
+        // FTS5 search (synchronous, connection locked briefly)
+        let fts5_results = {
+            let db = conn.lock().await;
+            self.fts5.search(&db, query, n)?
+        };
 
         // BM25 search (synchronous)
         let bm25_results = match &self.bm25 {
@@ -83,9 +86,15 @@ impl HybridSearch {
             None => Vec::new(),
         };
 
-        // Semantic search (async)
+        // Semantic search: embed first, then use the connection synchronously
         let semantic_results = match &self.semantic {
-            Some(semantic) => semantic.search(conn, query, n).await?,
+            Some(semantic) => match semantic.embed_query(query).await {
+                Some(emb) => {
+                    let db = conn.lock().await;
+                    semantic.search_with_embedding(&db, &emb, n)?
+                }
+                None => Vec::new(),
+            },
             None => Vec::new(),
         };
 

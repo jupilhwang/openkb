@@ -11,6 +11,7 @@ use crate::types::{SearchResult, BM25_B, BM25_K1};
 /// Documents are added as `(id, tokens)` pairs. The index maintains
 /// an inverted index, per-document term frequencies, document lengths,
 /// and global document frequencies for BM25 scoring.
+#[derive(Clone)]
 pub struct BM25Search {
     k1: f64,
     b: f64,
