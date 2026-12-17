@@ -41,10 +41,10 @@ pub struct QueryArgs {
 #[derive(Args, Debug)]
 #[command(
     long_about = "Get full content of a document, resource URI, or memory block. Supports line ranges and chunk selection with neighboring chunk context plus metadata.",
-    after_help = "EXAMPLES:\n  openkb get viking://resources/docs/a.md\n  openkb get docs/a.md --lines 10:40\n  openkb get viking://resources/docs/a.md --chunk 1 --json\n  openkb get ErrorPattern_login"
+    after_help = "EXAMPLES:\n  openkb get ~/Documents/guide.md\n  openkb get file:///Users/you/Documents/guide.md --lines 10:40\n  openkb get ~/Documents/guide.md --chunk 1 --json\n  openkb get ErrorPattern_login"
 )]
 pub struct GetArgs {
-    /// Document id, path, viking:// URI, or memory label.
+    /// Document id, file path (~/path or file:// URI), or memory label.
     #[arg(index = 1)]
     pub target: String,
     /// Line range A:B (1-based inclusive).

@@ -33,7 +33,7 @@ pub struct IngestArgs {
     /// Tags as JSON array, e.g. '["docs","web"]'.
     #[arg(long)]
     pub tags: Option<String>,
-    /// Target URI under viking://resources.
+    /// Target path under resources (e.g. notes/guide.md).
     #[arg(long)]
     pub to: Option<String>,
     /// Watch interval in minutes for refresh.

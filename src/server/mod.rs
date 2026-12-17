@@ -147,7 +147,7 @@ impl McpServer {
 
     #[tool(
         name = "openkb_get",
-        description = "Fetch full content by document id, path, viking:// URI, or memory label; supports --lines A:B and chunk N with neighboring chunk context and resource metadata. Use after search/openkb_query narrowed down candidates. Do not use to discover unknown items (use openkb_search or openkb_list). Example: {\"target\":\"viking://resources/docs/a.md\",\"lines\":\"10:40\"}."
+        description = "Fetch full content by document id, file path (including ~/path), file:// URI, or memory label; supports lines A:B and chunk N with neighboring chunk context and resource metadata. Use after search/openkb_query narrowed down candidates. Do not use to discover unknown items (use openkb_search or openkb_list). Example: {\"target\":\"~/Documents/guide.md\",\"lines\":\"10:40\"}."
     )]
     async fn openkb_get(&self, #[tool(aggr)] params: AgentGetParams) -> String {
         self.handle_agent_get(params).await

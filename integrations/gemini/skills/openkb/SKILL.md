@@ -36,7 +36,7 @@ Use `openkb` whenever an answer depends on **stored knowledge** rather than the 
 | --- | --- | --- |
 | `openkb_search` | Structured hybrid search over documents + memory | `{"query":"login error pattern","collection":"all","top_k":5}` |
 | `openkb_query` | Expansion + RRF + rerank one-shot search | `{"query":"how to deploy","top_k":5,"expand":true,"query_weight":2.0}` |
-| `openkb_get` | Full content by id/path/URI/label (lines/chunk) | `{"target":"viking://resources/docs/a.md","lines":"1:80"}` |
+| `openkb_get` | Full content by id, file path, `file://` URI, or label (lines/chunk) | `{"target":"~/Documents/guide.md","lines":"1:80"}` |
 | `openkb_add` | Ingest file/dir/URL/site/feed/DB | `{"source":"https://example.com","site":true,"depth":1,"max_pages":20}` |
 | `openkb_list` | List resources/docs/memory | `{"kind":"resources","limit":20}` |
 | `openkb_memory` | Memory actions incl. remember/recall/distill/handoff | `{"action":"remember","label":"UserPref_x","content":"..."}` |
@@ -48,7 +48,7 @@ Legacy tools `search`, `memory`, `system`, `ctx_execute`, `ctx_fetch`, `workspac
 ```bash
 openkb query "how to deploy the service" --top-k 5 --json
 openkb search "error pattern" --collection memory --mode hybrid
-openkb get viking://resources/docs/a.md --lines 20:60 --json
+openkb get ~/Documents/guide.md --lines 20:60 --json
 openkb add notes.md --description "project notes" --tags '["docs"]'
 openkb add https://example.com --site --depth 1 --max-pages 20 --delay-ms 500
 openkb add --db-url sqlite:///tmp/app.db --table users --description "users"

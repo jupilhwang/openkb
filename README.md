@@ -10,7 +10,7 @@ cargo install --path . --force
 openkb doctor                       # check LLM services, index, cache, memory counts
 openkb query "how does auth work"   # smart hybrid: expansion + BM25/vector + rerank
 openkb search "error pattern" --mode hybrid --json
-openkb get viking://resources/docs/a.md --lines 1:80 --json
+openkb get ~/Documents/guide.md --lines 1:80 --json
 openkb add https://example.com --site --depth 1 --max-pages 20
 openkb add --db-url sqlite:///tmp/app.db --table users
 openkb list resources --json
@@ -44,7 +44,7 @@ Other env vars: `SEARCH_ROOT`, `SEARCH_DB` (default `~/.cache/openkb/index.sqlit
 | --- | --- | --- | --- |
 | `openkb_search` | Question about docs, past decisions, preferences, error patterns | `query`, `collection` (documents/memory/all), `kind`, `tags`, `project`, `mode`, `top_k`, `expand` | `{"query":"login error","collection":"all","top_k":5}` |
 | `openkb_query` | Best-quality one-shot search (lex/vec/hyde expansion + RRF + rerank) | `query`, `collection`, `top_k`, `expand`, `query_weight` | `{"query":"how to deploy","expand":true,"top_k":5}` |
-| `openkb_get` | Read full content after search narrowed candidates | `target` (id/path/`viking://` URI/`memory://` label), `lines` `"A:B"`, `chunk` | `{"target":"viking://resources/docs/a.md","lines":"10:40"}` |
+| `openkb_get` | Read full content after search narrowed candidates | `target` (id, file path, `file://` URI, or memory label), `lines` `"A:B"`, `chunk` | `{"target":"~/Documents/guide.md","lines":"10:40"}` |
 | `openkb_add` | Ingest files, URLs, crawled sites, feeds, sqlite/postgres | `source`, `to`, `description`, `tags`, `watch_interval`, `site`, `depth`, `max_pages`, `delay_ms`, `same_prefix`, `sitemap`, `query`, `table`, `url_env`, `db_url` | `{"source":"https://example.com","site":true,"depth":2}` |
 | `openkb_list` | Discover available resources/docs/memory | `kind` (resources/docs/memory/all), `limit`, `project`, `tags` | `{"kind":"resources","limit":20}` |
 | `openkb_memory` | Session recall, durable memory, distill, handoff | `action` (remember/set/recall/get/list/distill/handoff/...), `label`, `content`, `tags`, `trigger` | `{"action":"recall","trigger":"session_start"}` |
@@ -59,7 +59,7 @@ Legacy tools remain: `search`, `memory`, `system`, `ctx_execute`, `ctx_fetch`, `
 openkb query "how to deploy" --top-k 5 --json
 openkb query "login bug" --no-expand
 openkb search "pattern" --collection memory --mode bm25
-openkb get docs/a.md --lines 10:40 --chunk 0
+openkb get ~/Documents/guide.md --lines 10:40 --chunk 0
 openkb add notes.md --description "notes" --tags '["docs"]'
 openkb add --config sources.yaml
 openkb add https://example.com/feed.xml --max-pages 20
@@ -108,7 +108,7 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 | Hybrid retrieval | BM25 + FTS5 + vector + RRF + reranker + rank-aware blending | vector + keyword | BM25/vector + reranker + typed expansion |
 | Query expansion | lex/vec/hyde variants with weighted RRF (opt-in) | limited | yes |
 | Memory blocks | 2,383+ blocks, recall/distill/handoff, decay/consolidation | yes | session indexing |
-| VFS/resources | local files/dirs, URLs, website crawler (robots/sitemap/ETag), sqlite/postgres | yes (viking://) | local docs |
+| VFS/resources | local files/dirs, URLs, website crawler (robots/sitemap/ETag), sqlite/postgres | yes | local docs |
 | Skills/peers | VFS-backed SKILL.md + peer registry | yes | skills docs |
 | Transports | stdio MCP + HTTP MCP + REST + CLI | MCP via plugin proxy | stdio MCP + HTTP daemon |
 | Zero-config models | local omlx auto-discovery + graceful BM25 fallback | server deployment | local models |

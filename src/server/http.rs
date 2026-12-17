@@ -373,7 +373,7 @@ fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "openkb_get",
-            "description": "Fetch full content by document id, path, viking:// URI, or memory label, optionally lines A:B or chunk N with neighbor context and metadata. Use after search. Example: {\"target\":\"viking://resources/docs/a.md\",\"lines\":\"1:40\"}.",
+            "description": "Fetch full content by document id, file path (~/path), file:// URI, or memory label, optionally lines A:B or chunk N with neighbor context and metadata. Use after search. Example: {\"target\":\"~/Documents/guide.md\",\"lines\":\"1:40\"}.",
             "inputSchema": serde_json::to_value(schema_for!(AgentGetParams)).unwrap_or(json!({"type":"object"}))
         }),
         json!({

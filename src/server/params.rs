@@ -280,8 +280,8 @@ pub struct AgentQueryParams {
 /// Parameters for the `openkb_get` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct AgentGetParams {
-    /// Document id, path, viking:// URI, memory://label, or memory label.
-    #[schemars(description = "Document id, path, viking:// URI, or memory label")]
+    /// Document id, file path (~/path, file:// URI), or memory label.
+    #[schemars(description = "Document id, file path (~/path or file:// URI), or memory label")]
     pub target: Option<String>,
     /// Explicit URI (alias for target).
     #[schemars(description = "URI to fetch")]
@@ -309,7 +309,7 @@ pub struct AgentAddParams {
     /// Local path alias.
     #[schemars(description = "Local path alias for source")]
     pub path: Option<String>,
-    /// Target URI under viking://resources.
+    /// Target path under resources.
     #[schemars(description = "Target URI")]
     pub to: Option<String>,
     /// Description metadata.
@@ -381,8 +381,8 @@ pub struct WorkspaceParams {
         description = "Action: list, tree, read, write, glob, grep, find, ingest, resources, watches, cancel_watch, refresh, skills, skill, skill_search, peers, peer_get, peer_set, peer_delete, peer_classify"
     )]
     pub action: String,
-    /// VFS URI (e.g. 'viking://resources/docs/a.md' or 'docs/a.md').
-    #[schemars(description = "VFS URI")]
+    /// VFS path (e.g. 'resources/docs/a.md').
+    #[schemars(description = "VFS path")]
     pub uri: Option<String>,
     /// Local filesystem path (alias for uri on reads).
     #[schemars(description = "Local filesystem path")]

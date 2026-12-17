@@ -160,15 +160,16 @@ impl McpServer {
         if let Some(label) = explicit_label {
             return self.agent_get_memory(&label).await;
         }
-        let target = params
+        let raw_target = params
             .target
             .clone()
             .or(params.uri.clone())
             .or(params.id.clone())
             .unwrap_or_default();
-        if target.trim().is_empty() {
+        if raw_target.trim().is_empty() {
             return err_json("target is required");
         }
+        let target = normalize_get_target(&raw_target);
         let lines = match params.lines.as_deref() {
             Some(raw) => match parse_line_range(raw) {
                 Ok(r) => Some(r),
@@ -541,6 +542,55 @@ impl McpServer {
             }
         }
     }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn expand_tilde_with_home(raw: &str, home: &std::path::Path) -> String {
+    if raw == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_string()
+}
+
+fn normalize_get_target(raw: &str) -> String {
+    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    normalize_get_target_with_home(raw, &home)
+}
+
+fn normalize_get_target_with_home(raw: &str, home: &std::path::Path) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path = if rest == "localhost" || rest.is_empty() {
+            String::new()
+        } else if let Some(after) = rest.strip_prefix("localhost/") {
+            format!("/{after}")
+        } else {
+            rest.to_string()
+        };
+        return expand_tilde_with_home(&percent_decode(&path), home);
+    }
+    expand_tilde_with_home(trimmed, home)
 }
 
 fn ok_json(vfs_root: &std::path::Path, hits: &[SearchHit], warning: Option<String>, query: &str) -> String {
@@ -1011,4 +1061,64 @@ mod tests {
         assert_eq!(v["status"], "ok");
         assert!(v["results"][0]["uri"].as_str().unwrap().contains("added.md"));
     }
+
+    #[test]
+    fn normalize_get_target_expands_tilde_and_file_uri() {
+        let home = std::path::Path::new("/home/tester");
+        assert_eq!(
+            normalize_get_target_with_home("~/Documents/guide.md", home),
+            "/home/tester/Documents/guide.md"
+        );
+        assert_eq!(normalize_get_target_with_home("~", home), "/home/tester");
+        assert_eq!(
+            normalize_get_target_with_home("file:///tmp/my%20note.md", home),
+            "/tmp/my note.md"
+        );
+        assert_eq!(
+            normalize_get_target_with_home("file://localhost/tmp/a.md", home),
+            "/tmp/a.md"
+        );
+        assert_eq!(
+            normalize_get_target_with_home("file://~/docs/a.md", home),
+            "/home/tester/docs/a.md"
+        );
+        assert_eq!(normalize_get_target_with_home("plain/id", home), "plain/id");
+    }
+
+    #[tokio::test]
+    async fn agent_get_supports_file_uri_and_tilde_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_td, server) = test_server().await;
+        let file = dir.path().join("my guide.md");
+        std::fs::write(&file, "line one\nline two\nline three").unwrap();
+        let uri = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
+        let out = server
+            .handle_agent_get(AgentGetParams {
+                target: Some(uri),
+                uri: None,
+                id: None,
+                label: None,
+                lines: Some("2:3".into()),
+                chunk: None,
+            })
+            .await;
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["status"], "ok", "out: {out}");
+        assert_eq!(v["results"][0]["snippet"], "line two\nline three");
+        assert_eq!(v["results"][0]["metadata"]["source"], "file");
+
+        let out = server
+            .handle_agent_get(AgentGetParams {
+                target: Some(file.to_string_lossy().into_owned()),
+                uri: None,
+                id: None,
+                label: None,
+                lines: Some("1:1".into()),
+                chunk: None,
+            })
+            .await;
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["results"][0]["snippet"], "line one");
+    }
+
 }
