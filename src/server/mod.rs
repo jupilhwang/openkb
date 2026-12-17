@@ -20,6 +20,7 @@ use crate::error::OpenkbError;
 // Sub-modules
 mod format;
 mod handlers;
+pub mod http;
 mod init;
 mod params;
 mod state;

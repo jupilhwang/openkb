@@ -6,9 +6,11 @@
 use clap::{Parser, Subcommand};
 
 pub mod common;
+pub mod doctor_cmd;
 pub mod formatter;
 pub mod memory_cmd;
 pub mod search_cmd;
+pub mod serve_cmd;
 pub mod system_cmd;
 pub mod workspace_cmd;
 
@@ -40,8 +42,10 @@ pub enum Commands {
     System(system_cmd::SystemArgs),
     /// Workspace operations (VFS, resources, skills, peers).
     Workspace(workspace_cmd::WorkspaceArgs),
-    /// Start the MCP server on stdio transport.
-    Serve,
+    /// Health check for LLM services, index, cache, and memory counts.
+    Doctor,
+    /// Start the MCP server on stdio (default) or HTTP transport.
+    Serve(serve_cmd::ServeArgs),
 }
 
 #[cfg(test)]
