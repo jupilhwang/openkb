@@ -421,11 +421,23 @@ fn find_min_span(content_lower: &str, terms: &[&str]) -> Option<usize> {
 
     for &term in terms {
         let term_lower = term.to_lowercase();
+        if term_lower.is_empty() {
+            continue;
+        }
+        let advance = term_lower
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
         let mut pos_list = Vec::new();
-        let mut start = 0;
-        while let Some(idx) = content_lower[start..].find(&term_lower) {
-            pos_list.push(start + idx);
-            start += idx + 1;
+        let mut start = 0usize;
+        while start < content_lower.len() {
+            let Some(idx) = content_lower[start..].find(&term_lower) else {
+                break;
+            };
+            let absolute = start + idx;
+            pos_list.push(absolute);
+            start = absolute + advance;
         }
         if pos_list.is_empty() {
             return None;
@@ -639,4 +651,60 @@ mod tests {
         // "hello world" → span should be 11 (from 'h' to end of 'world')
         assert!(span.unwrap() <= 11);
     }
+
+    #[test]
+    fn find_min_span_handles_korean_multibyte_terms() {
+        let content = "메모리 시스템 오류 패턴 메모리 시스템 오류";
+        let span = find_min_span(content, &["메모리", "시스템", "오류"]);
+        assert!(span.is_some());
+        let repeated = "메모리 오류 메모리 오류";
+        assert!(find_min_span(repeated, &["메모리", "오류"]).is_some());
+        let tail = "문서 끝 메모리";
+        assert!(find_min_span(tail, &["메모리"]).is_some());
+    }
+
+    #[test]
+    fn proximity_boost_handles_korean_documents_without_panic() {
+        let mut results = vec![HybridResult {
+            id: "ko".into(),
+            score: 1.0,
+            content: String::new(),
+            path: "/docs/ko.md".into(),
+            bm25_score: 1.0,
+            fts5_score: 0.0,
+            semantic_score: 0.0,
+            rerank_score: 0.0,
+            snippet: None,
+            matched_queries: Vec::new(),
+        }];
+        let mut documents = HashMap::new();
+        documents.insert(
+            "ko".to_string(),
+            Document {
+                id: "ko".to_string(),
+                content: "메모리 시스템 오류 패턴에 대한 한국어 문서입니다. 메모리 시스템".to_string(),
+                path: "/docs/ko.md".to_string(),
+                modified_at: 0,
+                indexed_at: 0,
+                freshness_bucket: String::new(),
+                retention_signal: String::new(),
+                parent_id: None,
+                content_type: "prose".to_string(),
+            },
+        );
+        apply_proximity_boost(&mut results, &["메모리", "시스템", "오류"], &documents);
+        assert!(results[0].score > 1.0);
+    }
+
+    #[test]
+    fn extract_snippet_handles_korean_boundaries() {
+        let content = format!("{}메모리 시스템 오류 패턴{}", "가".repeat(200), "나".repeat(200));
+        let snippet = extract_snippet(&content, "메모리", 30);
+        assert!(snippet.is_char_boundary(0));
+        assert!(snippet.len() <= 30);
+        let fallback = extract_snippet(&"메".repeat(200), "없는용어", 10);
+        assert!(!fallback.is_empty());
+        assert!(fallback.chars().count() <= 4);
+    }
+
 }

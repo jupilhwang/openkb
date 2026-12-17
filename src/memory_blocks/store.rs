@@ -424,7 +424,8 @@ impl MemoryBlockStore {
                     .map(|s| {
                         let trimmed = s.trim();
                         if trimmed.len() > 80 {
-                            format!("{}...", &trimmed[..80])
+                            let end = trimmed.floor_char_boundary(80);
+                            format!("{}...", &trimmed[..end])
                         } else {
                             trimmed.to_string()
                         }

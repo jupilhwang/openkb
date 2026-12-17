@@ -186,11 +186,12 @@ pub fn chunk_text(content: &str, max_chars: usize, overlap_chars: usize) -> Vec<
     for (i, (off, txt)) in sections.iter().enumerate() {
         let final_text = if i > 0 && overlap_chars > 0 {
             let prev_text = &sections[i - 1].1;
-            let overlap_start = prev_text.len().saturating_sub(overlap_chars);
+            let overlap_start = prev_text.floor_char_boundary(prev_text.len().saturating_sub(overlap_chars));
             let overlap = &prev_text[overlap_start..];
             let combined = format!("{overlap}\n\n{txt}");
             if combined.len() > max_chars {
-                combined[..max_chars].to_string()
+                let end = combined.floor_char_boundary(max_chars);
+                combined[..end].to_string()
             } else {
                 combined
             }

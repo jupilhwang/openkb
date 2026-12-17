@@ -243,7 +243,8 @@ fn snippet(content: &str, query: &str) -> String {
             return content[start..end].to_string();
         }
     }
-    content[..content.len().min(SNIPPET_MAX_LEN)].to_string()
+    let end = content.floor_char_boundary(content.len().min(SNIPPET_MAX_LEN));
+    content[..end].to_string()
 }
 
 #[cfg(test)]
@@ -402,4 +403,15 @@ mod tests {
         let a = args("hybrid", "documents");
         assert!(search_documents(&cfg, &a, true).is_ok());
     }
+
+    #[test]
+    fn snippet_handles_korean_char_boundaries() {
+        let content = format!("{}메모리 시스템{}", "가".repeat(120), "나".repeat(120));
+        let out = snippet(&content, "메모리");
+        assert!(!out.is_empty());
+        let long = "메".repeat(200);
+        let out = snippet(&long, "없음");
+        assert!(out.chars().count() <= SNIPPET_MAX_LEN / 3 + 1);
+    }
+
 }
