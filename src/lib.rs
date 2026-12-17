@@ -1,4 +1,4 @@
-//! remem — Memory and knowledge engine for AI coding assistants.
+//! openkb — Memory and knowledge engine for AI coding assistants.
 //!
 //! This crate provides document indexing, memory block management,
 //! hybrid search (BM25 + FTS5 + semantic), and an MCP server interface.

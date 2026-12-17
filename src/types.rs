@@ -1,4 +1,4 @@
-/// Core types, constants, and data structures for remem.
+/// Core types, constants, and data structures for openkb.
 ///
 /// Ported from the Python `types.py` module. All constants match
 /// the Python implementation exactly.

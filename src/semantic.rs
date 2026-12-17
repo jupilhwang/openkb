@@ -5,7 +5,7 @@
 /// embeddings with vector storage for cached similarity search.
 use std::time::Duration;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 use crate::types::{SearchResult, EMBEDDING_TIMEOUT_SECS, SEMANTIC_BATCH_SIZE, SEMANTIC_MAX_CONTENT_CHARS};
 use crate::vector_store::VectorStore;
 
@@ -57,22 +57,22 @@ impl EmbeddingClient for OllamaEmbeddingClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| RememError::Embedding(format!("HTTP request failed: {e}")))?;
+            .map_err(|e| OpenkbError::Embedding(format!("HTTP request failed: {e}")))?;
 
         if !resp.status().is_success() {
-            return Err(RememError::Embedding(format!(
+            return Err(OpenkbError::Embedding(format!(
                 "Ollama returned status {}",
                 resp.status()
             )));
         }
 
         let data: serde_json::Value = resp.json().await.map_err(|e| {
-            RememError::Embedding(format!("Failed to parse response: {e}"))
+            OpenkbError::Embedding(format!("Failed to parse response: {e}"))
         })?;
 
         let embeddings = data["data"]
             .as_array()
-            .ok_or_else(|| RememError::Embedding("Missing 'data' array in response".into()))?
+            .ok_or_else(|| OpenkbError::Embedding("Missing 'data' array in response".into()))?
             .iter()
             .map(|item| {
                 item["embedding"]

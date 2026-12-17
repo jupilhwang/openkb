@@ -48,7 +48,7 @@ pub enum SnapshotError {
     Envelope(#[from] EnvelopeError),
 
     #[error("memory store error: {0}")]
-    Store(#[from] crate::error::RememError),
+    Store(#[from] crate::error::OpenkbError),
 
     #[error("snapshot parse error: {0}")]
     Parse(#[from] SnapshotParseError),

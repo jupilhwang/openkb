@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://remem.local/schemas/envelope.v1.json",
+  "$id": "https://openkb.local/schemas/envelope.v1.json",
   "title": "Envelope v1",
   "type": "object",
   "required": ["v", "kind", "id", "session", "ts", "origin", "intent", "payload"],

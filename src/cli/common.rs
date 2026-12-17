@@ -7,17 +7,17 @@ use std::path::PathBuf;
 
 use crate::memory_blocks::MemoryBlockStore;
 
-/// Return the default cache directory: `~/.cache/opencode-remem`.
+/// Return the default cache directory: `~/.cache/openkb`.
 ///
-/// Respects `REMEM_CACHE_DIR` env var if set.
+/// Respects `OPENKB_CACHE_DIR` env var if set.
 pub fn default_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("REMEM_CACHE_DIR") {
+    if let Ok(dir) = std::env::var("OPENKB_CACHE_DIR") {
         return PathBuf::from(dir);
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".cache")
-        .join("opencode-remem")
+        .join("openkb")
 }
 
 /// Initialize a `MemoryBlockStore` at the default cache path.
@@ -171,37 +171,37 @@ mod tests {
 
     #[test]
     #[serial]
-    fn default_cache_dir_contains_opencode_remem() {
+    fn default_cache_dir_contains_openkb() {
         // Clear env var to test default path
-        let original = std::env::var("REMEM_CACHE_DIR").ok();
-        std::env::remove_var("REMEM_CACHE_DIR");
+        let original = std::env::var("OPENKB_CACHE_DIR").ok();
+        std::env::remove_var("OPENKB_CACHE_DIR");
 
         let dir = default_cache_dir();
         assert!(
-            dir.to_string_lossy().contains("opencode-remem"),
+            dir.to_string_lossy().contains("openkb"),
             "got: {}",
             dir.display()
         );
 
         // Restore
         if let Some(v) = original {
-            std::env::set_var("REMEM_CACHE_DIR", v);
+            std::env::set_var("OPENKB_CACHE_DIR", v);
         }
     }
 
     #[test]
     #[serial]
     fn default_cache_dir_respects_env_var() {
-        let original = std::env::var("REMEM_CACHE_DIR").ok();
-        std::env::set_var("REMEM_CACHE_DIR", "/tmp/test-remem-cache");
+        let original = std::env::var("OPENKB_CACHE_DIR").ok();
+        std::env::set_var("OPENKB_CACHE_DIR", "/tmp/test-openkb-cache");
 
         let dir = default_cache_dir();
-        assert_eq!(dir, PathBuf::from("/tmp/test-remem-cache"));
+        assert_eq!(dir, PathBuf::from("/tmp/test-openkb-cache"));
 
         // Restore
         match original {
-            Some(v) => std::env::set_var("REMEM_CACHE_DIR", v),
-            None => std::env::remove_var("REMEM_CACHE_DIR"),
+            Some(v) => std::env::set_var("OPENKB_CACHE_DIR", v),
+            None => std::env::remove_var("OPENKB_CACHE_DIR"),
         }
     }
 }

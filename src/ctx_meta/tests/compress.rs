@@ -22,7 +22,7 @@ fn req_with(source: serde_json::Value, max_chars: Option<usize>) -> CompressRequ
 fn test_compress_returns_res_envelope_with_summary() {
     let source = json!({
         "task": "Phase 6 ctx_meta",
-        "branch": "feature/remem-context-mode-v1",
+        "branch": "feature/openkb-context-mode-v1",
         "notes": "big payload body",
     });
     let env = ctx_compress(req_with(source, None), test_origin())

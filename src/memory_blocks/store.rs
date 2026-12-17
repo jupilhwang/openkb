@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use rusqlite::params;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 use crate::types::DEFAULT_IMPORTANCE;
 
 use super::helpers::{
@@ -32,7 +32,7 @@ impl MemoryBlockStore {
         let mut rows = stmt.query_map(params![label], row_to_block)?;
         match rows.next() {
             Some(Ok(block)) => Ok(Some(block)),
-            Some(Err(e)) => Err(RememError::Database(e)),
+            Some(Err(e)) => Err(OpenkbError::Database(e)),
             None => Ok(None),
         }
     }
@@ -47,7 +47,7 @@ impl MemoryBlockStore {
         let existing = self.get_block(&block.label)?;
         if let Some(ref ex) = existing {
             if ex.read_only {
-                return Err(RememError::ReadOnly(block.label.clone()));
+                return Err(OpenkbError::ReadOnly(block.label.clone()));
             }
         }
 
@@ -158,9 +158,9 @@ impl MemoryBlockStore {
         validate_label(label)?;
         let block = self
             .get_block(label)?
-            .ok_or_else(|| RememError::NotFound(label.to_string()))?;
+            .ok_or_else(|| OpenkbError::NotFound(label.to_string()))?;
         if block.read_only {
-            return Err(RememError::ReadOnly(label.to_string()));
+            return Err(OpenkbError::ReadOnly(label.to_string()));
         }
         self.conn
             .execute("DELETE FROM memory_blocks WHERE label = ?1", params![label])?;
@@ -250,9 +250,9 @@ impl MemoryBlockStore {
         validate_label(label)?;
         let block = self
             .get_block(label)?
-            .ok_or_else(|| RememError::NotFound(label.to_string()))?;
+            .ok_or_else(|| OpenkbError::NotFound(label.to_string()))?;
         if block.read_only {
-            return Err(RememError::ReadOnly(label.to_string()));
+            return Err(OpenkbError::ReadOnly(label.to_string()));
         }
 
         let new_scope = updates.scope.as_deref().unwrap_or(&block.scope);
@@ -291,10 +291,10 @@ impl MemoryBlockStore {
     pub fn replace_content(&self, label: &str, old_str: &str, new_str: &str) -> Result<()> {
         let block = self
             .get_block(label)?
-            .ok_or_else(|| RememError::NotFound(label.to_string()))?;
+            .ok_or_else(|| OpenkbError::NotFound(label.to_string()))?;
 
         if !block.content.contains(old_str) {
-            return Err(RememError::MemoryBlock(format!(
+            return Err(OpenkbError::MemoryBlock(format!(
                 "String '{old_str}' not found in block '{label}'"
             )));
         }

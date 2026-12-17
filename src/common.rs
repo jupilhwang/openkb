@@ -1,4 +1,4 @@
-/// Common utilities shared across remem modules.
+/// Common utilities shared across openkb modules.
 ///
 /// Ported from Python `_common.py`. Provides YAML frontmatter parsing
 /// with fallback for environments without a full YAML parser.

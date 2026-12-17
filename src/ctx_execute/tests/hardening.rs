@@ -137,7 +137,7 @@ fn test_ctx_execute_applies_memory_cap_256mb() {
 #[test]
 fn test_ctx_execute_timeout_kills_process_group() {
     let store = InMemoryHandleStore::new();
-    let tmp_path = format!("/tmp/remem-bgpid-{}.txt", ulid::Ulid::new());
+    let tmp_path = format!("/tmp/openkb-bgpid-{}.txt", ulid::Ulid::new());
     // 30 s sleep → must be actively killed; can't exit naturally in-window.
     let script = format!("sleep 30 & echo $! > {}; wait", tmp_path);
     let req = req_raw(ScriptLang::Bash, &script, 300);

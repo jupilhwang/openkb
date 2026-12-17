@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use rusqlite::params;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 use crate::types::{AUTO_PROMOTE_MIN_AGE_DAYS, AUTO_PROMOTE_MIN_FREQUENCY, AUTO_PROMOTE_MIN_IMPORTANCE};
 
 use super::helpers::{extract_label_prefix, row_to_block, similarity_ratio_thresholded};
@@ -140,7 +140,7 @@ impl MemoryBlockStore {
     ) -> Result<()> {
         let survivor = self
             .get_block(survivor_label)?
-            .ok_or_else(|| RememError::NotFound(survivor_label.to_string()))?;
+            .ok_or_else(|| OpenkbError::NotFound(survivor_label.to_string()))?;
 
         let survivor_lines: Vec<&str> = survivor.content.split('\n').collect();
         let survivor_set: HashSet<&str> = survivor_lines.iter().copied().collect();

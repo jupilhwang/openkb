@@ -13,17 +13,17 @@ use crate::memory_blocks::{MemoryBlock, MemoryBlockStore};
 
 fn sample_origin() -> Origin {
     Origin {
-        tool: "remem".to_string(),
+        tool: "openkb".to_string(),
         agent: "memory".to_string(),
-        project: Some("remem-context-mode".to_string()),
+        project: Some("openkb-context-mode".to_string()),
     }
 }
 
 fn sample_snapshot() -> SnapshotV1 {
     SnapshotV1 {
         task: "phase-1 session snapshot standardization".to_string(),
-        branch: "feature/remem-context-mode-v1".to_string(),
-        worktree: "/Users/jhwang/.config/opencode/.worktrees/remem-context-mode".to_string(),
+        branch: "feature/openkb-context-mode-v1".to_string(),
+        worktree: "/Users/jhwang/.config/opencode/.worktrees/openkb-context-mode".to_string(),
         pdca_phase: "DO".to_string(),
         progress: "types + store scaffolded".to_string(),
         next_action: "wire recall_snapshot".to_string(),
@@ -67,8 +67,8 @@ fn test_recall_snapshot_returns_envelope_when_block_exists() {
     let store = make_store();
     let content = "\
 task: phase-1 session snapshot standardization
-branch: feature/remem-context-mode-v1
-worktree: /Users/jhwang/.config/opencode/.worktrees/remem-context-mode
+branch: feature/openkb-context-mode-v1
+worktree: /Users/jhwang/.config/opencode/.worktrees/openkb-context-mode
 pdca_phase: DO
 progress: types + store scaffolded
 next_action: wire recall_snapshot
@@ -88,7 +88,7 @@ carryover:
         .expect("unwrap envelope")
         .expect("inline data");
     assert_eq!(snap.task, "phase-1 session snapshot standardization");
-    assert_eq!(snap.branch, "feature/remem-context-mode-v1");
+    assert_eq!(snap.branch, "feature/openkb-context-mode-v1");
     assert_eq!(snap.pdca_phase, "DO");
     assert_eq!(snap.carryover, vec!["revisit envelope tests split"]);
 }

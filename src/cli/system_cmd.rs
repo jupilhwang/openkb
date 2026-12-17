@@ -12,7 +12,7 @@ use crate::memory_blocks::MemoryBlockStore;
 
 /// Message shown when a server-only feature is requested via CLI.
 const SERVER_MODE_MSG: &str =
-    "This action requires MCP server mode. Run `remem serve` to start the server.";
+    "This action requires MCP server mode. Run `openkb serve` to start the server.";
 
 /// Arguments for the `system` subcommand.
 #[derive(Args, Debug)]
@@ -239,7 +239,7 @@ mod tests {
     fn parse_system_check_onboarding() {
         use crate::cli::Cli;
         use clap::Parser;
-        let cli = Cli::try_parse_from(["remem", "system", "check-onboarding"]).unwrap();
+        let cli = Cli::try_parse_from(["openkb", "system", "check-onboarding"]).unwrap();
         match cli.command {
             crate::cli::Commands::System(ref args) => match &args.action {
                 SystemAction::CheckOnboarding => {}
@@ -253,7 +253,7 @@ mod tests {
     fn parse_system_maintenance() {
         use crate::cli::Cli;
         use clap::Parser;
-        let cli = Cli::try_parse_from(["remem", "system", "maintenance"]).unwrap();
+        let cli = Cli::try_parse_from(["openkb", "system", "maintenance"]).unwrap();
         match cli.command {
             crate::cli::Commands::System(ref args) => match &args.action {
                 SystemAction::Maintenance => {}

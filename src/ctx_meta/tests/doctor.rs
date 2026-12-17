@@ -14,7 +14,7 @@ use crate::snapshot::SNAPSHOT_LATEST_LABEL;
 
 const SAMPLE_SNAPSHOT: &str = "\
 task: phase-6 ctx_meta
-branch: feature/remem-context-mode-v1
+branch: feature/openkb-context-mode-v1
 worktree: /tmp/wt
 pdca_phase: DO
 progress: tests green

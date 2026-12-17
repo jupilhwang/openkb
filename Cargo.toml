@@ -1,16 +1,16 @@
 [package]
-name = "remem"
+name = "openkb"
 version = "0.1.0"
 edition = "2021"
 description = "Memory and knowledge engine for AI coding assistants"
 license = "MIT"
 
 [[bin]]
-name = "remem"
+name = "openkb"
 path = "src/main.rs"
 
 [lib]
-name = "remem"
+name = "openkb"
 path = "src/lib.rs"
 
 [dependencies]

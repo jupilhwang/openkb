@@ -151,7 +151,7 @@ pub enum StatsError {
     Envelope(#[from] EnvelopeError),
 
     #[error("memory store error: {0}")]
-    MemoryStore(#[from] crate::error::RememError),
+    MemoryStore(#[from] crate::error::OpenkbError),
 
     #[error("event log error: {0}")]
     EventLog(#[from] EventLogError),

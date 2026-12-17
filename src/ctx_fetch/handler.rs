@@ -73,7 +73,7 @@ fn build_summary(doc_id: &str) -> String {
 
 fn default_origin() -> Origin {
     Origin {
-        tool: "remem".to_string(),
+        tool: "openkb".to_string(),
         agent: "ctx_fetch".to_string(),
         project: None,
     }

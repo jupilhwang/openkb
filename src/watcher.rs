@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 
 /// Simplified watch event types.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,11 +39,11 @@ impl FileWatcher {
                 }
             }
         })
-        .map_err(|e| RememError::Io(std::io::Error::other(e.to_string())))?;
+        .map_err(|e| OpenkbError::Io(std::io::Error::other(e.to_string())))?;
 
         watcher
             .watch(&root, RecursiveMode::Recursive)
-            .map_err(|e| RememError::Io(std::io::Error::other(e.to_string())))?;
+            .map_err(|e| OpenkbError::Io(std::io::Error::other(e.to_string())))?;
 
         Ok(Self { _watcher: watcher })
     }

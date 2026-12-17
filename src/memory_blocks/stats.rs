@@ -6,7 +6,7 @@
 
 use rusqlite::params;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 
 use super::helpers::validate_label;
 use super::types::{MemoryStats, RelatedBlock};
@@ -76,7 +76,7 @@ impl MemoryBlockStore {
         validate_label(label)?;
         let block = self
             .get_block(label)?
-            .ok_or_else(|| RememError::NotFound(label.to_string()))?;
+            .ok_or_else(|| OpenkbError::NotFound(label.to_string()))?;
 
         let mut results: Vec<RelatedBlock> = Vec::new();
 

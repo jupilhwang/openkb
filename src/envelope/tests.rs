@@ -21,9 +21,9 @@ fn sample_ts() -> DateTime<Utc> {
 
 fn sample_origin() -> Origin {
     Origin {
-        tool: "remem".to_string(),
+        tool: "openkb".to_string(),
         agent: "dev".to_string(),
-        project: Some("remem-context-mode".to_string()),
+        project: Some("openkb-context-mode".to_string()),
     }
 }
 
@@ -427,9 +427,9 @@ fn test_validate_fails_summary_121_chars_multibyte() {
 #[test]
 fn test_origin_rejects_unknown_fields() {
     let raw = json!({
-        "tool": "remem",
+        "tool": "openkb",
         "agent": "dev",
-        "project": "remem-context-mode",
+        "project": "openkb-context-mode",
         "extra_field": "x"
     });
     let result: Result<Origin, _> = serde_json::from_value(raw);

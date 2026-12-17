@@ -18,7 +18,7 @@ pub(super) use crate::memory_blocks::MemoryBlockStore;
 
 pub(super) fn test_origin() -> Origin {
     Origin {
-        tool: "remem".to_string(),
+        tool: "openkb".to_string(),
         agent: "ctx_meta_test".to_string(),
         project: None,
     }

@@ -104,7 +104,7 @@ impl McpServer {
             Ok(docs) => docs,
             Err(e) => {
                 self.state.indexing_in_progress.store(false, Ordering::Release);
-                eprintln!("[remem] Reindex spawn_blocking failed: {e}");
+                eprintln!("[openkb] Reindex spawn_blocking failed: {e}");
                 return status("❌", "Error", "indexing task failed unexpectedly");
             }
         };
@@ -131,7 +131,7 @@ impl McpServer {
         self.state.bm25_ready.store(true, Ordering::Release);
         self.state.indexing_in_progress.store(false, Ordering::Release);
 
-        eprintln!("[remem] Reindexed {} documents in {:?}", doc_count, start.elapsed());
+        eprintln!("[openkb] Reindexed {} documents in {:?}", doc_count, start.elapsed());
 
         status(
             "✅",

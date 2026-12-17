@@ -21,7 +21,7 @@ pub(super) const FAST_TIMEOUT_MS: u64 = 5_000;
 
 pub(super) fn test_origin() -> Origin {
     Origin {
-        tool: "remem".to_string(),
+        tool: "openkb".to_string(),
         agent: "ctx_execute_test".to_string(),
         project: None,
     }

@@ -4,7 +4,7 @@
 /// f32 BLOBs in SQLite and performs cosine similarity search in Rust.
 use rusqlite::Connection;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 
 /// Compute cosine similarity between two f32 slices.
 ///
@@ -138,7 +138,7 @@ impl VectorStore {
         match result {
             Ok(hash) => Ok(Some(hash)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(RememError::Database(e)),
+            Err(e) => Err(OpenkbError::Database(e)),
         }
     }
 
@@ -175,7 +175,7 @@ impl VectorStore {
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(RememError::Database(e)),
+            Err(e) => Err(OpenkbError::Database(e)),
         }
     }
 

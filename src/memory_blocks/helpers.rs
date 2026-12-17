@@ -11,7 +11,7 @@
 use chrono::{DateTime, Utc};
 use regex::Regex;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 use crate::types::{DECAY_LAMBDA, DEFAULT_BLOCK_LIMIT, DEFAULT_IMPORTANCE};
 
 use super::types::{ListFilters, MemoryBlock};
@@ -219,22 +219,22 @@ pub(crate) fn extract_wiki_links(content: &str) -> Vec<(String, String)> {
 /// Validate that a label is safe for use.
 pub(crate) fn validate_label(label: &str) -> Result<()> {
     if label.is_empty() || label.trim().is_empty() {
-        return Err(RememError::MemoryBlock("Label cannot be empty".into()));
+        return Err(OpenkbError::MemoryBlock("Label cannot be empty".into()));
     }
     // Wiki namespace labels may use forward slashes for hierarchy
     if label.starts_with("Wiki/") {
         if label.contains('\\') || label.contains("..") {
-            return Err(RememError::MemoryBlock(format!(
+            return Err(OpenkbError::MemoryBlock(format!(
                 "Label '{label}' contains invalid characters (\\, or ..)"
             )));
         }
     } else if label.contains('/') || label.contains('\\') || label.contains("..") {
-        return Err(RememError::MemoryBlock(format!(
+        return Err(OpenkbError::MemoryBlock(format!(
             "Label '{label}' contains invalid characters (/, \\, or ..)"
         )));
     }
     if label.starts_with('.') {
-        return Err(RememError::MemoryBlock(format!(
+        return Err(OpenkbError::MemoryBlock(format!(
             "Label '{label}' cannot start with a dot"
         )));
     }

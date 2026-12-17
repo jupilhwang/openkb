@@ -13,7 +13,7 @@ use crate::types::PREVIEW_MAX_CHARS;
 
 /// Message shown when a server-only feature is requested via CLI.
 const SERVER_MODE_MSG: &str = "Document search requires MCP server mode. \
-     Run `remem serve` to start the server, then use search via MCP client.";
+     Run `openkb serve` to start the server, then use search via MCP client.";
 
 /// Arguments for the `search` subcommand.
 #[derive(Args, Debug)]
@@ -230,7 +230,7 @@ mod tests {
         // Verify the default via clap parsing
         use crate::cli::Cli;
         use clap::Parser;
-        let cli = Cli::try_parse_from(["remem", "search", "--query", "test"]).unwrap();
+        let cli = Cli::try_parse_from(["openkb", "search", "--query", "test"]).unwrap();
         match cli.command {
             crate::cli::Commands::Search(ref args) => {
                 assert_eq!(args.collection, "memory");
@@ -243,7 +243,7 @@ mod tests {
     fn search_default_limit_is_five() {
         use crate::cli::Cli;
         use clap::Parser;
-        let cli = Cli::try_parse_from(["remem", "search", "--query", "test"]).unwrap();
+        let cli = Cli::try_parse_from(["openkb", "search", "--query", "test"]).unwrap();
         match cli.command {
             crate::cli::Commands::Search(ref args) => {
                 assert_eq!(args.limit, 5);

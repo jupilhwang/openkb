@@ -88,7 +88,7 @@ impl McpServer {
     /// Build an `Origin` for the given tool name.
     pub(crate) fn make_origin(&self, agent: &str) -> Origin {
         Origin {
-            tool: "remem".to_string(),
+            tool: "openkb".to_string(),
             agent: agent.to_string(),
             project: Some(self.state.project_name.clone()),
         }

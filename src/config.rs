@@ -1,4 +1,4 @@
-/// Configuration loading for remem.
+/// Configuration loading for openkb.
 ///
 /// Reads environment variables with sensible defaults, matching
 /// the Python `server.py::_load_config()` behavior exactly.
@@ -40,7 +40,7 @@ impl Config {
     ///
     /// Env vars (matching Python implementation):
     /// - `SEARCH_ROOT` — document scan root (default: current dir)
-    /// - `SEARCH_DB` — SQLite path (default: `~/.cache/opencode-remem/index.sqlite`)
+    /// - `SEARCH_DB` — SQLite path (default: `~/.cache/openkb/index.sqlite`)
     /// - `EMBEDDING_MODEL` — model name (default: `bge-m3:latest`)
     /// - `OPENAI_BASE_URL` — embedding API base (default: `http://localhost:11434/v1`)
     /// - `SEARCH_RERANKER` — enable reranker (default: `true`)
@@ -108,16 +108,16 @@ impl Config {
     }
 }
 
-/// Build the default database path: `~/.cache/opencode-remem/index.sqlite`.
+/// Build the default database path: `~/.cache/openkb/index.sqlite`.
 fn default_db_path() -> String {
     if let Some(home) = env::var_os("HOME") {
         let mut p = PathBuf::from(home);
         p.push(".cache");
-        p.push("opencode-remem");
+        p.push("openkb");
         p.push("index.sqlite");
         p.to_string_lossy().into_owned()
     } else {
-        ".cache/opencode-remem/index.sqlite".into()
+        ".cache/openkb/index.sqlite".into()
     }
 }
 
@@ -231,7 +231,7 @@ mod tests {
     #[serial]
     fn cache_dir_derived_from_db_path() {
         // Cache dir should always be the parent directory of the db_path
-        with_env_vars(&[("SEARCH_DB", "/data/remem/index.sqlite")], || {
+        with_env_vars(&[("SEARCH_DB", "/data/openkb/index.sqlite")], || {
             let cfg = Config::from_env();
             assert_eq!(
                 cfg.cache_dir,
@@ -244,7 +244,7 @@ mod tests {
     #[serial]
     fn default_db_path_contains_cache_dir() {
         let path = default_db_path();
-        assert!(path.contains("opencode-remem"));
+        assert!(path.contains("openkb"));
         assert!(path.ends_with("index.sqlite"));
     }
 }

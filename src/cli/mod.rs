@@ -1,4 +1,4 @@
-//! CLI module for remem.
+//! CLI module for openkb.
 //!
 //! Provides the command-line interface using clap derive macros.
 //! Dispatches to memory, search, and system subcommands.
@@ -11,10 +11,10 @@ pub mod memory_cmd;
 pub mod search_cmd;
 pub mod system_cmd;
 
-/// Top-level CLI parser for remem.
+/// Top-level CLI parser for openkb.
 #[derive(Parser, Debug)]
 #[command(
-    name = "remem",
+    name = "openkb",
     version,
     about = "Memory and knowledge engine for AI coding assistants"
 )]
@@ -52,7 +52,7 @@ mod tests {
 
     #[test]
     fn parse_memory_get() {
-        let cli = parse(&["remem", "memory", "get", "--label", "foo"]).unwrap();
+        let cli = parse(&["openkb", "memory", "get", "--label", "foo"]).unwrap();
         assert!(!cli.json);
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn parse_memory_set_with_all_options() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "set",
             "--label",
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn parse_search_with_defaults() {
-        let cli = parse(&["remem", "search", "--query", "test"]).unwrap();
+        let cli = parse(&["openkb", "search", "--query", "test"]).unwrap();
         match cli.command {
             Commands::Search(ref args) => {
                 assert_eq!(args.query, "test");
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn parse_system_status() {
-        let cli = parse(&["remem", "system", "status"]).unwrap();
+        let cli = parse(&["openkb", "system", "status"]).unwrap();
         match cli.command {
             Commands::System(ref args) => match &args.action {
                 system_cmd::SystemAction::Status { .. } => {}
@@ -148,19 +148,19 @@ mod tests {
 
     #[test]
     fn json_flag_is_global() {
-        let cli = parse(&["remem", "--json", "system", "status"]).unwrap();
+        let cli = parse(&["openkb", "--json", "system", "status"]).unwrap();
         assert!(cli.json);
     }
 
     #[test]
     fn json_flag_after_subcommand() {
-        let cli = parse(&["remem", "system", "--json", "status"]).unwrap();
+        let cli = parse(&["openkb", "system", "--json", "status"]).unwrap();
         assert!(cli.json);
     }
 
     #[test]
     fn parse_memory_delete() {
-        let cli = parse(&["remem", "memory", "delete", "--label", "old_block"]).unwrap();
+        let cli = parse(&["openkb", "memory", "delete", "--label", "old_block"]).unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
                 memory_cmd::MemoryAction::Delete { label } => {
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn parse_memory_list_defaults() {
-        let cli = parse(&["remem", "memory", "list"]).unwrap();
+        let cli = parse(&["openkb", "memory", "list"]).unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
                 memory_cmd::MemoryAction::List {
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn parse_memory_recall() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "recall",
             "--trigger",
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn parse_memory_consolidate() {
-        let cli = parse(&["remem", "memory", "consolidate"]).unwrap();
+        let cli = parse(&["openkb", "memory", "consolidate"]).unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
                 memory_cmd::MemoryAction::Consolidate => {}
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn parse_memory_stats() {
-        let cli = parse(&["remem", "memory", "stats"]).unwrap();
+        let cli = parse(&["openkb", "memory", "stats"]).unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
                 memory_cmd::MemoryAction::Stats => {}
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn parse_memory_handoff() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "handoff",
             "--label",
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn parse_memory_distill() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "distill",
             "--label",
@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn parse_memory_promote() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "promote",
             "--label",
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn parse_memory_replace() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "replace",
             "--label",
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn parse_memory_related() {
-        let cli = parse(&["remem", "memory", "related", "--label", "block1"]).unwrap();
+        let cli = parse(&["openkb", "memory", "related", "--label", "block1"]).unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
                 memory_cmd::MemoryAction::Related { label } => {
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn parse_memory_unarchive() {
-        let cli = parse(&["remem", "memory", "unarchive", "--label", "block1"]).unwrap();
+        let cli = parse(&["openkb", "memory", "unarchive", "--label", "block1"]).unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
                 memory_cmd::MemoryAction::Unarchive { label } => {
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn parse_memory_update() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "update",
             "--label",
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn parse_memory_search() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "memory",
             "search",
             "--query",
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn parse_system_index() {
-        let cli = parse(&["remem", "system", "index", "--path", "/tmp/docs"]).unwrap();
+        let cli = parse(&["openkb", "system", "index", "--path", "/tmp/docs"]).unwrap();
         match cli.command {
             Commands::System(ref args) => match &args.action {
                 system_cmd::SystemAction::Index { path } => {
@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn parse_system_onboarding() {
         let cli = parse(&[
-            "remem",
+            "openkb",
             "system",
             "onboarding",
             "--project",
@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn unknown_subcommand_fails() {
-        let result = parse(&["remem", "bogus"]);
+        let result = parse(&["openkb", "bogus"]);
         assert!(result.is_err());
     }
 }

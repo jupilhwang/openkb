@@ -19,7 +19,7 @@ use crate::snapshot::SNAPSHOT_LATEST_LABEL;
 
 const SAMPLE_SNAPSHOT: &str = "\
 task: phase-3 ctx_resume
-branch: feature/remem-context-mode-v1
+branch: feature/openkb-context-mode-v1
 worktree: /tmp/wt
 pdca_phase: DO
 progress: implementation in flight
@@ -28,7 +28,7 @@ next_action: ship ctx_resume module
 
 fn origin() -> Origin {
     Origin {
-        tool: "remem".into(),
+        tool: "openkb".into(),
         agent: "ctx_resume".into(),
         project: None,
     }

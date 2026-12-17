@@ -1,4 +1,4 @@
-//! MCP server module for remem.
+//! MCP server module for openkb.
 //!
 //! Provides a JSON-RPC stdio server with five tools: `search`, `memory`,
 //! `system`, `ctx_execute`, and `ctx_fetch`.
@@ -15,7 +15,7 @@ use rmcp::model::{ServerCapabilities, ServerInfo};
 use rmcp::service::ServiceExt;
 use rmcp::{tool, ServerHandler};
 
-use crate::error::RememError;
+use crate::error::OpenkbError;
 
 // Sub-modules
 mod format;
@@ -55,16 +55,16 @@ impl McpServer {
     /// Run the server on stdio transport.
     ///
     /// This blocks until the client disconnects.
-    pub async fn run_stdio(self) -> std::result::Result<(), RememError> {
+    pub async fn run_stdio(self) -> std::result::Result<(), OpenkbError> {
         let transport = rmcp::transport::io::stdio();
         let server = self
             .serve(transport)
             .await
             .map_err(|e: std::io::Error| {
-                RememError::Io(std::io::Error::other(format!("MCP server error: {e}")))
+                OpenkbError::Io(std::io::Error::other(format!("MCP server error: {e}")))
             })?;
         server.waiting().await.map_err(|e| {
-            RememError::Io(std::io::Error::other(format!("MCP server error: {e}")))
+            OpenkbError::Io(std::io::Error::other(format!("MCP server error: {e}")))
         })?;
         Ok(())
     }

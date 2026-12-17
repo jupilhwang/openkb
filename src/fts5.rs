@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
-use crate::error::{RememError, Result};
+use crate::error::{OpenkbError, Result};
 use crate::types::{SearchResult, RRF_K};
 
 /// SQLite FTS5 search engine with trigram and porter-stemmed tables.
@@ -33,7 +33,7 @@ impl FTS5Search {
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_')
         {
-            return Err(RememError::Config(format!(
+            return Err(OpenkbError::Config(format!(
                 "invalid table prefix '{}': only alphanumeric and underscore allowed",
                 table_prefix
             )));
@@ -283,7 +283,7 @@ impl FTS5Search {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::RememError;
+    use crate::error::OpenkbError;
 
     fn setup_db() -> Connection {
         Connection::open_in_memory().expect("in-memory db")
@@ -294,7 +294,7 @@ mod tests {
         let result = FTS5Search::new("bad;prefix");
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(matches!(err, RememError::Config(_)));
+        assert!(matches!(err, OpenkbError::Config(_)));
     }
 
     #[test]

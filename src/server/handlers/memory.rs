@@ -566,7 +566,7 @@ impl McpServer {
                 match DateTime::parse_from_rfc3339(&s) {
                     Ok(dt) => Some(dt.with_timezone(&chrono::Utc)),
                     Err(_) => {
-                        eprintln!("[remem] Invalid 'since' datetime (ignored): {s}");
+                        eprintln!("[openkb] Invalid 'since' datetime (ignored): {s}");
                         None
                     }
                 }
