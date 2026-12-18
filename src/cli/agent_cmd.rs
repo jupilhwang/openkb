@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::cli::formatter;
 use crate::config::Config;
 use crate::server::{
-    boot_index, init_app_state, AgentGetParams, AgentListParams, AgentQueryParams, AppState,
+    boot_index_readonly, init_app_state, AgentGetParams, AgentListParams, AgentQueryParams, AppState,
     McpServer,
 };
 
@@ -75,7 +75,7 @@ pub struct ListArgs {
 async fn build_state(config: &Config, with_docs: bool) -> anyhow::Result<Arc<AppState>> {
     let state = init_app_state(config.clone())?;
     if with_docs {
-        boot_index(state.clone()).await;
+        boot_index_readonly(state.clone()).await;
     }
     Ok(state)
 }
@@ -311,6 +311,11 @@ mod tests {
             project: None,
         };
         execute_query_with_config(&config, &query, true).await.unwrap();
+        let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap_or(0);
+        assert_eq!(stored, 0, "CLI query must not write SEARCH_ROOT files into the shared index");
 
         let get = GetArgs {
             target: dir

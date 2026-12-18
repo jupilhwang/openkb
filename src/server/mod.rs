@@ -31,7 +31,7 @@ pub use format::{
     format_related_to, preview, status,
 };
 pub use init::{
-    background_backfill, boot_index, index_embeddings, init_app_state, load_docs_from_db,
+    background_backfill, boot_index, boot_index_readonly, index_embeddings, init_app_state, load_docs_from_db,
     migrate_cache_dir, open_doc_db, seed_default_blocks, sync_vfs_index,
     try_acquire_backfill_leader,
 };

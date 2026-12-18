@@ -232,6 +232,13 @@ pub async fn boot_index(state: Arc<AppState>) {
     boot_index_core(state, leader.is_some()).await;
 }
 
+/// Index documents in memory without writing the shared document DB.
+/// Short-lived CLI processes use this: their `SEARCH_ROOT` defaults to the
+/// shell cwd, which must not leak into the index the daemon serves.
+pub async fn boot_index_readonly(state: Arc<AppState>) {
+    boot_index_core(state, false).await;
+}
+
 /// Load indexed documents from the document DB into memory (shared daemon index).
 pub async fn load_docs_from_db(state: Arc<AppState>) -> bool {
     let Some(db) = state.doc_db.clone() else {
