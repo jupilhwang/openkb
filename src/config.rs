@@ -11,7 +11,7 @@ use crate::types::{
     MEMORY_PURGE_GRACE_DAYS_DEFAULT,
 };
 
-/// Application configuration loaded from env vars and the YAML config files.
+/// Application configuration loaded from env vars and the TOML config files.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Root directory to scan for documents.
@@ -22,7 +22,7 @@ pub struct Config {
     pub cache_dir: PathBuf,
     /// Root directory for the virtual filesystem (resources, skills, peers).
     pub vfs_root: PathBuf,
-    /// Embedding model name (see `config/defaults.yaml`).
+    /// Embedding model name (see `config/defaults.toml`).
     pub embedding_model: String,
     /// Base URL for the OpenAI-compatible embedding API.
     pub embedding_base_url: String,
@@ -53,12 +53,12 @@ pub struct Config {
 
 impl Config {
     /// Load configuration: env vars, then the user config file, then the
-    /// embedded `config/defaults.yaml` (see [`crate::config_file`]).
+    /// embedded `config/defaults.toml` (see [`crate::config_file`]).
     ///
     /// Env vars:
     /// - `SEARCH_ROOT` — document scan root (default: current dir)
     /// - `SEARCH_DB` — SQLite path (default: `~/.cache/openkb/index.sqlite`)
-    /// - `OPENKB_CONFIG` — user config file (default: `~/.config/openkb/config.yaml`)
+    /// - `OPENKB_CONFIG` — user config file (default: `~/.config/openkb/config.toml`)
     /// - `EMBEDDING_MODEL`, `OPENKB_EMBEDDING_BASE_URL` / `OPENAI_BASE_URL`,
     ///   `OPENKB_EMBEDDING_QUERY_PREFIX` — embedding settings
     /// - `OPENKB_RERANK_MODEL`, `OPENKB_RERANK_BASE_URL` — reranker settings
@@ -274,7 +274,7 @@ mod tests {
         for k in &keys {
             env::remove_var(k);
         }
-        env::set_var("OPENKB_CONFIG", "/nonexistent/openkb-test.yaml");
+        env::set_var("OPENKB_CONFIG", "/nonexistent/openkb-test.toml");
 
         let cfg = Config::from_env();
         assert_eq!(cfg.embedding_model, "embeddinggemma-300m-bf16");
@@ -345,10 +345,10 @@ mod tests {
     #[serial]
     fn config_file_overrides_defaults_and_env_overrides_file() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "embedding:\n  model: file-embed\n  base_url: http://file:1/v1\nrerank:\n  model: file-rerank\n",
+            "[embedding]\nmodel = \"file-embed\"\nbase_url = \"http://file:1/v1\"\n[rerank]\nmodel = \"file-rerank\"\n",
         )
         .unwrap();
         with_env_vars(

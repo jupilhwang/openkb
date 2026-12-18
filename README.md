@@ -26,19 +26,20 @@ openkb install --agent all          # installs HTTP client configs + launchd dae
 
 ### Zero-config model services
 
-Default models and the server URL live in [`config/defaults.yaml`](config/defaults.yaml), not in the Rust code. To change them, create `~/.config/openkb/config.yaml` (or set `OPENKB_CONFIG`) with only the keys you want to override:
+Default models and the server URL live in [`config/defaults.toml`](config/defaults.toml), not in the Rust code. To change them, create `~/.config/openkb/config.toml` (or set `OPENKB_CONFIG`) with only the keys you want to override:
 
-```yaml
-embedding:
-  model: bge-m3-mlx-fp16
-  base_url: http://127.0.0.1:8000/v1
-rerank:
-  model: bge-reranker-v2-m3-ko
+```toml
+[embedding]
+model = "bge-m3-mlx-fp16"
+base_url = "http://127.0.0.1:8000/v1"
+
+[rerank]
+model = "bge-reranker-v2-m3-ko"
 ```
 
-Precedence: env var, then user file, then `config/defaults.yaml`. Changing the embedding model changes the vector size, so re-embed after a switch. The defaults target a local omlx server at `http://127.0.0.1:8001/v1`; the bearer key is resolved from `OPENKB_API_KEY` / `OPENAI_API_KEY`, else `auth.api_key` in `~/.omlx/settings.json` (only for localhost URLs). Every service degrades gracefully to BM25 when unreachable or unauthorized.
+Precedence: env var, then user file, then `config/defaults.toml`. Changing the embedding model changes the vector size, so re-embed after a switch. The defaults target a local omlx server at `http://127.0.0.1:8001/v1`; the bearer key is resolved from `OPENKB_API_KEY` / `OPENAI_API_KEY`, else `auth.api_key` in `~/.omlx/settings.json` (only for localhost URLs). Every service degrades gracefully to BM25 when unreachable or unauthorized.
 
-| Purpose | Default model (from `config/defaults.yaml`) | Env overrides |
+| Purpose | Default model (from `config/defaults.toml`) | Env overrides |
 | --- | --- | --- |
 | Embedding | `embeddinggemma-300m-bf16` (768-dim; queries get the `task: search result | query: ` prompt) | `OPENKB_EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `OPENKB_EMBEDDING_QUERY_PREFIX`, `OPENAI_BASE_URL` |
 | Reranker (`POST /rerank`) | `hs-rerank-1` (hindsight-ai, MIT, multilingual cross-encoder) | `OPENKB_RERANK_BASE_URL`, `OPENKB_RERANK_MODEL` |

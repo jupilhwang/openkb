@@ -65,6 +65,7 @@ ulid = { version = "1", features = ["serde"] }
 # Unix syscalls (setrlimit, setsid, kill) — ctx_execute sandbox
 libc = "0.2"
 postgres = { version = "0.19.15", default-features = false, features = ["with-chrono-0_4"] }
+toml = "1"
 
 [dev-dependencies]
 tempfile = "3"

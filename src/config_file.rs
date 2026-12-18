@@ -1,6 +1,6 @@
-//! Layered YAML settings: embedded `config/defaults.yaml`, then the user file.
+//! Layered TOML settings: embedded `config/defaults.toml`, then the user file.
 //!
-//! The user file is `$OPENKB_CONFIG`, or `~/.config/openkb/config.yaml`. It may
+//! The user file is `$OPENKB_CONFIG`, or `~/.config/openkb/config.toml`. It may
 //! hold any subset of keys; nested maps merge, other values replace.
 
 use std::collections::BTreeMap;
@@ -8,9 +8,9 @@ use std::env;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use serde_yml::Value;
+use toml::{Table, Value};
 
-const DEFAULTS_YAML: &str = include_str!("../config/defaults.yaml");
+const DEFAULTS_TOML: &str = include_str!("../config/defaults.toml");
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -47,12 +47,12 @@ impl Settings {
     pub fn load() -> Self {
         let defaults = parse_defaults();
         if let Some(user) = read_user_file() {
-            match serde_yml::from_value(deep_merge(defaults.clone(), user)) {
+            match deep_merge(defaults.clone(), user).try_into() {
                 Ok(s) => return s,
                 Err(e) => eprintln!("openkb: ignoring invalid config file: {e}"),
             }
         }
-        serde_yml::from_value(defaults).expect("config/defaults.yaml is invalid")
+        defaults.try_into().expect("config/defaults.toml is invalid")
     }
 
     /// Query prefix for `model`: the first configured key found in its name.
@@ -67,8 +67,8 @@ impl Settings {
     }
 }
 
-fn parse_defaults() -> Value {
-    serde_yml::from_str(DEFAULTS_YAML).expect("config/defaults.yaml is not valid YAML")
+fn parse_defaults() -> Table {
+    DEFAULTS_TOML.parse().expect("config/defaults.toml is not valid TOML")
 }
 
 fn user_config_path() -> Option<(PathBuf, bool)> {
@@ -76,10 +76,10 @@ fn user_config_path() -> Option<(PathBuf, bool)> {
         return Some((PathBuf::from(p), true));
     }
     let home = env::var_os("HOME")?;
-    Some((PathBuf::from(home).join(".config/openkb/config.yaml"), false))
+    Some((PathBuf::from(home).join(".config/openkb/config.toml"), false))
 }
 
-fn read_user_file() -> Option<Value> {
+fn read_user_file() -> Option<Table> {
     let (path, explicit) = user_config_path()?;
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -90,9 +90,8 @@ fn read_user_file() -> Option<Value> {
             return None;
         }
     };
-    match serde_yml::from_str::<Value>(&text) {
-        Ok(Value::Null) => None,
-        Ok(v) => Some(v),
+    match text.parse::<Table>() {
+        Ok(t) => Some(t),
         Err(e) => {
             eprintln!("openkb: ignoring {}: {e}", path.display());
             None
@@ -100,20 +99,15 @@ fn read_user_file() -> Option<Value> {
     }
 }
 
-fn deep_merge(base: Value, over: Value) -> Value {
-    match (base, over) {
-        (Value::Mapping(mut b), Value::Mapping(o)) => {
-            for (k, v) in o {
-                let merged = match b.remove(&k) {
-                    Some(old) => deep_merge(old, v),
-                    None => v,
-                };
-                b.insert(k, merged);
-            }
-            Value::Mapping(b)
-        }
-        (_, over) => over,
+fn deep_merge(mut base: Table, over: Table) -> Table {
+    for (key, value) in over {
+        let merged = match (base.remove(&key), value) {
+            (Some(Value::Table(b)), Value::Table(o)) => Value::Table(deep_merge(b, o)),
+            (_, v) => v,
+        };
+        base.insert(key, merged);
     }
+    base
 }
 
 #[cfg(test)]
@@ -121,9 +115,9 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
-    fn write_cfg(dir: &tempfile::TempDir, yaml: &str) -> PathBuf {
-        let p = dir.path().join("config.yaml");
-        std::fs::write(&p, yaml).unwrap();
+    fn write_cfg(dir: &tempfile::TempDir, text: &str) -> PathBuf {
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, text).unwrap();
         p
     }
 
@@ -131,7 +125,7 @@ mod tests {
     #[serial]
     fn defaults_load_without_user_file() {
         let dir = tempfile::TempDir::new().unwrap();
-        env::set_var("OPENKB_CONFIG", dir.path().join("missing.yaml"));
+        env::set_var("OPENKB_CONFIG", dir.path().join("missing.toml"));
         let s = Settings::load();
         env::remove_var("OPENKB_CONFIG");
         assert_eq!(s.embedding.model, "embeddinggemma-300m-bf16");
@@ -144,7 +138,7 @@ mod tests {
     #[serial]
     fn user_file_overrides_only_the_keys_it_sets() {
         let dir = tempfile::TempDir::new().unwrap();
-        let p = write_cfg(&dir, "rerank:\n  model: my-rerank\nembedding:\n  base_url: http://h:1/v1\n");
+        let p = write_cfg(&dir, "[rerank]\nmodel = \"my-rerank\"\n[embedding]\nbase_url = \"http://h:1/v1\"\n");
         env::set_var("OPENKB_CONFIG", &p);
         let s = Settings::load();
         env::remove_var("OPENKB_CONFIG");
@@ -158,7 +152,7 @@ mod tests {
     #[serial]
     fn invalid_user_file_falls_back_to_defaults() {
         let dir = tempfile::TempDir::new().unwrap();
-        let p = write_cfg(&dir, "embedding: [not, a, map]\n");
+        let p = write_cfg(&dir, "embedding = [1, 2\n");
         env::set_var("OPENKB_CONFIG", &p);
         let s = Settings::load();
         env::remove_var("OPENKB_CONFIG");
@@ -169,7 +163,7 @@ mod tests {
     #[serial]
     fn query_prefix_matches_model_name_case_insensitively() {
         let dir = tempfile::TempDir::new().unwrap();
-        env::set_var("OPENKB_CONFIG", dir.path().join("missing.yaml"));
+        env::set_var("OPENKB_CONFIG", dir.path().join("missing.toml"));
         let s = Settings::load();
         env::remove_var("OPENKB_CONFIG");
         assert_eq!(s.query_prefix_for("EmbeddingGemma-300m"), "task: search result | query: ");
