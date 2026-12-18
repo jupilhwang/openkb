@@ -38,6 +38,9 @@ async fn main() -> anyhow::Result<()> {
         openkb::cli::Commands::Doctor => {
             openkb::cli::doctor_cmd::execute(cli.json).await?;
         }
+        openkb::cli::Commands::Hook(ref args) => {
+            openkb::cli::hook_cmd::execute(args).await?;
+        }
         openkb::cli::Commands::Serve(ref args) => {
             openkb::cli::serve_cmd::execute(args).await?;
         }

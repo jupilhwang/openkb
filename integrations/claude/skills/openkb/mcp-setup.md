@@ -24,7 +24,7 @@ claude plugin marketplace add <path-to-openkb-repo>/integrations/claude
 claude plugin install openkb@openkb
 ```
 
-Plugin includes `.mcp.json`, `skills/openkb/SKILL.md`, `commands/` (`/openkb-search`, `/openkb-recall`, `/openkb-save`) and `hooks/hooks.json` (SessionStart recall, PreCompact snapshot, SessionEnd consolidate).
+Plugin includes `.mcp.json`, `skills/openkb/SKILL.md`, `commands/` (`/openkb-search`, `/openkb-recall`, `/openkb-save`). Hooks are not part of the plugin: `openkb install --agent claude` adds `openkb hook` to `~/.claude/settings.json` for SessionStart, UserPromptSubmit, SubagentStart, PostCompact, and SessionEnd.
 
 ## Claude Desktop
 

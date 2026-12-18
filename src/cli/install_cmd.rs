@@ -12,13 +12,17 @@ const SKILL_MD: &str = include_str!("../../skills/openkb/SKILL.md");
 const MCP_SETUP_MD: &str = include_str!("../../skills/openkb/references/mcp-setup.md");
 const CLAUDE_INSTRUCTIONS: &str = include_str!("../../integrations/claude/instructions/openkb.md");
 const CLAUDE_PLUGIN_JSON: &str = include_str!("../../integrations/claude/.claude-plugin/plugin.json");
-const CLAUDE_HOOKS_JSON: &str = include_str!("../../integrations/claude/hooks/hooks.json");
-const HOOK_SESSION_START: &str = include_str!("../../integrations/claude/hooks/session-start.sh");
-const HOOK_PRE_COMPACT: &str = include_str!("../../integrations/claude/hooks/pre-compact.sh");
-const HOOK_SESSION_END: &str = include_str!("../../integrations/claude/hooks/session-end.sh");
 const CLAUDE_CMD_SEARCH: &str = include_str!("../../integrations/claude/commands/openkb-search.md");
 const CLAUDE_CMD_RECALL: &str = include_str!("../../integrations/claude/commands/openkb-recall.md");
 const CLAUDE_CMD_SAVE: &str = include_str!("../../integrations/claude/commands/openkb-save.md");
+/// Claude Code hook events routed to `openkb hook`, with timeouts in seconds.
+const CLAUDE_HOOK_EVENTS: [(&str, u32); 5] = [
+    ("SessionStart", 10),
+    ("UserPromptSubmit", 5),
+    ("SubagentStart", 5),
+    ("PostCompact", 10),
+    ("SessionEnd", 10),
+];
 const CODEX_AGENTS_MD: &str = include_str!("../../integrations/codex/AGENTS.md");
 const GEMINI_MD: &str = include_str!("../../integrations/gemini/GEMINI.md");
 const GEMINI_EXT_JSON: &str = include_str!("../../integrations/gemini/gemini-extension.json");
@@ -177,6 +181,48 @@ impl Installer {
         self.write_file(path, &text, false)
     }
 
+    /// Route every openkb hook event to `<bin> hook` in Claude settings.json.
+    /// Earlier openkb hook commands are replaced; other hooks are kept.
+    fn merge_claude_hooks(&mut self, path: &Path) -> anyhow::Result<()> {
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let mut value: Value = serde_json::from_str(&existing).unwrap_or_else(|_| json!({}));
+        if !value.is_object() {
+            value = json!({});
+        }
+        let before = value.clone();
+        let command = format!("{} hook", self.bin);
+        let hooks = value
+            .as_object_mut()
+            .expect("object")
+            .entry("hooks".to_string())
+            .or_insert_with(|| json!({}));
+        if !hooks.is_object() {
+            *hooks = json!({});
+        }
+        let hooks = hooks.as_object_mut().expect("object");
+        for (event, timeout) in CLAUDE_HOOK_EVENTS {
+            let groups = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
+            if !groups.is_array() {
+                *groups = json!([]);
+            }
+            let groups = groups.as_array_mut().expect("array");
+            for group in groups.iter_mut() {
+                if let Some(list) = group["hooks"].as_array_mut() {
+                    list.retain(|h| !h["command"].as_str().unwrap_or("").contains("openkb"));
+                }
+            }
+            groups.retain(|g| g["hooks"].as_array().map(|l| !l.is_empty()).unwrap_or(true));
+            groups.push(json!({"hooks": [{"type": "command", "command": command, "timeout": timeout}]}));
+        }
+        if value == before {
+            self.actions.push(format!("unchanged {}", path.display()));
+            return Ok(());
+        }
+        let mut text = serde_json::to_string_pretty(&value)?;
+        text.push('\n');
+        self.write_file(path, &text, false)
+    }
+
     fn upsert_opencode_remote(&mut self, path: &Path) -> anyhow::Result<()> {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
         let escaped_url = self.mcp_url.replace('\\', "\\\\").replace('"', "\\\"");
@@ -274,19 +320,7 @@ impl Installer {
         self.write_file(&plugin.join("commands/openkb-search.md"), CLAUDE_CMD_SEARCH, false)?;
         self.write_file(&plugin.join("commands/openkb-recall.md"), CLAUDE_CMD_RECALL, false)?;
         self.write_file(&plugin.join("commands/openkb-save.md"), CLAUDE_CMD_SAVE, false)?;
-        self.write_file(&plugin.join("hooks/hooks.json"), CLAUDE_HOOKS_JSON, false)?;
-        self.write_file(
-            &plugin.join("hooks/session-start.sh"),
-            HOOK_SESSION_START,
-            true,
-        )?;
-        self.write_file(
-            &plugin.join("hooks/pre-compact.sh"),
-            HOOK_PRE_COMPACT,
-            true,
-        )?;
-        self.write_file(&plugin.join("hooks/session-end.sh"), HOOK_SESSION_END, true)?;
-        Ok(())
+        self.merge_claude_hooks(&base.join("settings.json"))
     }
 
     fn install_codex(&mut self) -> anyhow::Result<()> {
@@ -534,12 +568,12 @@ mod tests {
         );
         assert!(std::fs::read_to_string(&claude_md).unwrap().contains("<!-- openkb:start -->"));
         assert!(home.path().join(".claude/skills/openkb/SKILL.md").exists());
-        assert!(home.path().join(".claude/plugins/openkb/hooks/hooks.json").exists());
-        let hook = home.path().join(".claude/plugins/openkb/hooks/session-start.sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert!(std::fs::metadata(&hook).unwrap().permissions().mode() & 0o111 != 0);
+        for (event, _) in CLAUDE_HOOK_EVENTS {
+            assert_eq!(
+                claude_settings["hooks"][event][0]["hooks"][0]["command"],
+                "/opt/test/bin/openkb hook",
+                "{event}"
+            );
         }
         assert!(home.path().join(".claude/skills/openkb/SKILL.md").exists());
         assert!(std::fs::read_dir(home.path().join(".claude")).unwrap().any(|e| {
@@ -580,6 +614,46 @@ mod tests {
         let claude_after = std::fs::read_to_string(&claude_md).unwrap();
         assert_eq!(claude_before, claude_after);
         assert_eq!(claude_after.matches("<!-- openkb:start -->").count(), 1);
+    }
+
+    #[test]
+    fn claude_hooks_replace_old_openkb_hooks_and_keep_others() {
+        let home = tempfile::TempDir::new().unwrap();
+        let settings = home.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings,
+            json!({"hooks": {
+                "UserPromptSubmit": [{"hooks": [
+                    {"type": "command", "command": "/home/x/.config/openkb/recall.sh"},
+                    {"type": "command", "command": "other-tool notify"}
+                ]}],
+                "SessionEnd": [{"hooks": [
+                    {"type": "command", "command": "/home/x/.claude/plugins/openkb/hooks/session-end.sh"}
+                ]}]
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        execute(&args(home.path(), "claude", false)).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let cmds = |event: &str| -> Vec<String> {
+            v["hooks"][event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|g| g["hooks"].as_array().unwrap().iter())
+                .map(|h| h["command"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(cmds("UserPromptSubmit"), ["other-tool notify", "/opt/test/bin/openkb hook"]);
+        assert_eq!(cmds("SessionEnd"), ["/opt/test/bin/openkb hook"]);
+        assert_eq!(v["hooks"]["SubagentStart"][0]["hooks"][0]["timeout"], 5);
+
+        execute(&args(home.path(), "claude", false)).unwrap();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), text, "second run is a no-op");
     }
 
     #[test]

@@ -615,6 +615,24 @@ mod tests {
     }
 
     #[test]
+    fn recall_snapshots_are_newest_first() {
+        let store = make_store();
+        for (label, updated) in [
+            ("Session_p_aaaa", "2026-12-01 10:00:00"),
+            ("Session_p_zzzz", "2026-12-18 10:00:00"),
+            ("Session_p_mmmm", "2026-12-10 10:00:00"),
+        ] {
+            let mut b = make_block(label, "snapshot");
+            b.memory_type = "session-snapshot".to_string();
+            b.updated_at = Some(updated.to_string());
+            store.set_block(&b).unwrap();
+        }
+        let pack = store.recall("session_start", None).unwrap();
+        let labels: Vec<&str> = pack["snapshots"].iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Session_p_zzzz", "Session_p_mmmm", "Session_p_aaaa"]);
+    }
+
+    #[test]
     fn recall_session_start_includes_wiki_pages() {
         let store = make_store();
         let page = make_block("Wiki/Guide/TestPage", "This is a guide for testing");

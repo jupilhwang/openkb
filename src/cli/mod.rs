@@ -10,6 +10,7 @@ pub mod common;
 pub mod daemon_cmd;
 pub mod doctor_cmd;
 pub mod formatter;
+pub mod hook_cmd;
 pub mod ingest_cmd;
 pub mod install_cmd;
 pub mod memory_cmd;
@@ -61,6 +62,8 @@ pub enum Commands {
     Daemon(daemon_cmd::DaemonArgs),
     /// Health check for LLM services, index, cache, and memory counts.
     Doctor,
+    /// Agent hook entrypoint: reads Claude Code hook JSON on stdin.
+    Hook(hook_cmd::HookArgs),
     /// Start the MCP server on stdio (default) or HTTP transport.
     Serve(serve_cmd::ServeArgs),
 }

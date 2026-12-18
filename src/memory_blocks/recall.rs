@@ -28,10 +28,7 @@ impl MemoryBlockStore {
             "session_start" => {
                 result.insert(
                     "snapshots".to_string(),
-                    self.list_blocks(&ListFilters {
-                        memory_type: Some("session-snapshot".to_string()),
-                        ..clone_base_filters(&base_filters)
-                    })?,
+                    self.recent_snapshots(&base_filters)?,
                 );
                 result.insert(
                     "error_patterns".to_string(),
@@ -124,10 +121,7 @@ impl MemoryBlockStore {
             "before_delegate" => {
                 result.insert(
                     "snapshots".to_string(),
-                    self.list_blocks(&ListFilters {
-                        memory_type: Some("session-snapshot".to_string()),
-                        ..clone_base_filters(&base_filters)
-                    })?,
+                    self.recent_snapshots(&base_filters)?,
                 );
                 result.insert(
                     "error_patterns".to_string(),
@@ -175,10 +169,7 @@ impl MemoryBlockStore {
                 );
                 result.insert(
                     "snapshots".to_string(),
-                    self.list_blocks(&ListFilters {
-                        memory_type: Some("session-snapshot".to_string()),
-                        ..clone_base_filters(&base_filters)
-                    })?,
+                    self.recent_snapshots(&base_filters)?,
                 );
                 result.insert(
                     "analyses".to_string(),
@@ -192,5 +183,19 @@ impl MemoryBlockStore {
         }
 
         Ok(result)
+    }
+
+    /// Session snapshots, newest first. `list_blocks` orders by label, which
+    /// says nothing about recency for snapshot labels.
+    // ponytail: loads every live snapshot before truncating; consolidate keeps the count small.
+    fn recent_snapshots(&self, base: &ListFilters) -> Result<Vec<super::types::MemoryBlock>> {
+        let mut blocks = self.list_blocks(&ListFilters {
+            memory_type: Some("session-snapshot".to_string()),
+            limit: None,
+            ..clone_base_filters(base)
+        })?;
+        blocks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        blocks.truncate(base.limit.unwrap_or(RECALL_PER_SECTION_LIMIT));
+        Ok(blocks)
     }
 }

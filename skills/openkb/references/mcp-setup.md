@@ -51,7 +51,7 @@ User scope `~/.claude.json` (or `~/.claude/settings.json`) `mcpServers`:
 }
 ```
 
-The bundled Claude Code plugin (`integrations/claude/`) ships the same remote `.mcp.json`, `skills/openkb/SKILL.md`, `/openkb-*` commands, and SessionStart/PreCompact/SessionEnd hooks (hooks use the `openkb` CLI and are fail-safe). Copy the skill to `~/.claude/skills/openkb/` and add the instructions snippet to `~/.claude/CLAUDE.md`.
+The bundled Claude Code plugin (`integrations/claude/`) ships the same remote `.mcp.json`, `skills/openkb/SKILL.md`, and `/openkb-*` commands. `openkb install --agent claude` adds the `openkb hook` command to `~/.claude/settings.json` for SessionStart, UserPromptSubmit, SubagentStart, PostCompact, and SessionEnd (fail-safe, never blocks). Copy the skill to `~/.claude/skills/openkb/` and add the instructions snippet to `~/.claude/CLAUDE.md`.
 
 ## Codex CLI
 

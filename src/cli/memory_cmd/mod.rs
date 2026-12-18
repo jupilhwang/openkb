@@ -11,7 +11,7 @@ mod actions_crud;
 mod helpers;
 
 /// Re-export all action handlers under a single `actions` namespace.
-mod actions {
+pub(crate) mod actions {
     pub use super::actions_advanced::*;
     pub use super::actions_crud::*;
 }
