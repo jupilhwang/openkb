@@ -2,11 +2,7 @@
 
 use std::time::Duration;
 
-const FALLBACK_MODELS: &[&str] = &[
-    "qmd-query-expansion-1.7B-mlx-mixed-4-6",
-    "qmd-query-expansion-1.7B-mlx-4-6",
-    "qmd-query-expansion-qwen3.5-2B-mlx-4bit",
-];
+use crate::config_file::Settings;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryExpansion {
@@ -106,10 +102,11 @@ impl QueryExpander {
                 if models.iter().any(|m| m == &self.model) {
                     Some(self.model.clone())
                 } else {
-                    FALLBACK_MODELS
-                        .iter()
-                        .find(|m| models.iter().any(|x| x == **m))
-                        .map(|m| m.to_string())
+                    Settings::load()
+                        .query_expansion
+                        .fallback_models
+                        .into_iter()
+                        .find(|m| models.contains(m))
                 }
             }
             None => Some(self.model.clone()),

@@ -6,6 +6,7 @@
 pub mod chunker;
 pub mod common;
 pub mod config;
+pub mod config_file;
 pub mod error;
 pub mod tokenizer;
 pub mod types;

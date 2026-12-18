@@ -315,7 +315,7 @@ mod tests {
             rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
             rerank_model: "hs-rerank-1".to_string(),
             query_expansion_base_url: "http://127.0.0.1:1/v1".to_string(),
-            query_expansion_model: "qmd-query-expansion-1.7B-mlx-mixed-4-6".to_string(),
+            query_expansion_model: "qmd-query-expansion-1.7B".to_string(),
             query_expansion_enabled: false,
             use_reranker: true,
             memory_max_entries: 2000,

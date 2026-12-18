@@ -5,12 +5,13 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::config_file::Settings;
 use crate::types::{
     MAINTENANCE_INTERVAL_MINUTES_DEFAULT, MEMORY_MAX_BYTES_DEFAULT, MEMORY_MAX_ENTRIES_DEFAULT,
     MEMORY_PURGE_GRACE_DAYS_DEFAULT,
 };
 
-/// Application configuration loaded from environment variables.
+/// Application configuration loaded from env vars and the YAML config files.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Root directory to scan for documents.
@@ -21,7 +22,7 @@ pub struct Config {
     pub cache_dir: PathBuf,
     /// Root directory for the virtual filesystem (resources, skills, peers).
     pub vfs_root: PathBuf,
-    /// Embedding model name (e.g. "embeddinggemma-300m-bf16").
+    /// Embedding model name (see `config/defaults.yaml`).
     pub embedding_model: String,
     /// Base URL for the OpenAI-compatible embedding API.
     pub embedding_base_url: String,
@@ -50,23 +51,19 @@ pub struct Config {
     pub embedding_query_prefix: String,
 }
 
-/// EmbeddingGemma expects a task prompt on queries; other models get none.
-fn default_query_prefix(model: &str) -> &'static str {
-    if model.to_lowercase().contains("embeddinggemma") {
-        "task: search result | query: "
-    } else {
-        ""
-    }
-}
-
 impl Config {
-    /// Load configuration from environment variables with defaults.
+    /// Load configuration: env vars, then the user config file, then the
+    /// embedded `config/defaults.yaml` (see [`crate::config_file`]).
     ///
-    /// Env vars (matching Python implementation):
+    /// Env vars:
     /// - `SEARCH_ROOT` — document scan root (default: current dir)
     /// - `SEARCH_DB` — SQLite path (default: `~/.cache/openkb/index.sqlite`)
-    /// - `EMBEDDING_MODEL` — model name (default: `bge-m3:latest`)
-    /// - `OPENAI_BASE_URL` — embedding API base (default: `http://localhost:11434/v1`)
+    /// - `OPENKB_CONFIG` — user config file (default: `~/.config/openkb/config.yaml`)
+    /// - `EMBEDDING_MODEL`, `OPENKB_EMBEDDING_BASE_URL` / `OPENAI_BASE_URL`,
+    ///   `OPENKB_EMBEDDING_QUERY_PREFIX` — embedding settings
+    /// - `OPENKB_RERANK_MODEL`, `OPENKB_RERANK_BASE_URL` — reranker settings
+    /// - `OPENKB_QUERY_EXPANSION_MODEL`, `OPENKB_QUERY_EXPANSION_BASE_URL`,
+    ///   `OPENKB_QUERY_EXPANSION` — query expansion settings
     /// - `SEARCH_RERANKER` — enable reranker (default: `true`)
     /// - `MEMORY_MAX_ENTRIES` — max entries (default: 2000)
     /// - `MEMORY_MAX_BYTES` — max bytes (default: 10485760)
@@ -93,27 +90,33 @@ impl Config {
             }),
         );
 
-        let embedding_model = env::var("EMBEDDING_MODEL")
-            .unwrap_or_else(|_| "embeddinggemma-300m-bf16".into());
+        let settings = Settings::load();
+
+        let embedding_model =
+            env::var("EMBEDDING_MODEL").unwrap_or_else(|_| settings.embedding.model.clone());
 
         let embedding_query_prefix = env::var("OPENKB_EMBEDDING_QUERY_PREFIX")
-            .unwrap_or_else(|_| default_query_prefix(&embedding_model).to_string());
+            .unwrap_or_else(|_| settings.query_prefix_for(&embedding_model));
 
         let embedding_base_url = env::var("OPENKB_EMBEDDING_BASE_URL")
             .or_else(|_| env::var("OPENAI_BASE_URL"))
-            .unwrap_or_else(|_| "http://127.0.0.1:8001/v1".into());
+            .unwrap_or_else(|_| settings.embedding.base_url.clone());
 
         let rerank_base_url = env::var("OPENKB_RERANK_BASE_URL")
-            .unwrap_or_else(|_| embedding_base_url.clone());
+            .ok()
+            .or_else(|| settings.rerank.base_url.clone())
+            .unwrap_or_else(|| embedding_base_url.clone());
 
-        let rerank_model = env::var("OPENKB_RERANK_MODEL")
-            .unwrap_or_else(|_| "hs-rerank-1".into());
+        let rerank_model =
+            env::var("OPENKB_RERANK_MODEL").unwrap_or_else(|_| settings.rerank.model.clone());
 
         let query_expansion_base_url = env::var("OPENKB_QUERY_EXPANSION_BASE_URL")
-            .unwrap_or_else(|_| embedding_base_url.clone());
+            .ok()
+            .or_else(|| settings.query_expansion.base_url.clone())
+            .unwrap_or_else(|| embedding_base_url.clone());
 
         let query_expansion_model = env::var("OPENKB_QUERY_EXPANSION_MODEL")
-            .unwrap_or_else(|_| "qmd-query-expansion-1.7B-mlx-mixed-4-6".into());
+            .unwrap_or_else(|_| settings.query_expansion.model.clone());
 
         let query_expansion_enabled = env::var("OPENKB_QUERY_EXPANSION")
             .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
@@ -249,6 +252,8 @@ mod tests {
         let keys = [
             "SEARCH_ROOT",
             "SEARCH_DB",
+            "OPENKB_CONFIG",
+            "OPENKB_EMBEDDING_QUERY_PREFIX",
             "EMBEDDING_MODEL",
             "OPENAI_BASE_URL",
             "OPENKB_EMBEDDING_BASE_URL",
@@ -269,6 +274,7 @@ mod tests {
         for k in &keys {
             env::remove_var(k);
         }
+        env::set_var("OPENKB_CONFIG", "/nonexistent/openkb-test.yaml");
 
         let cfg = Config::from_env();
         assert_eq!(cfg.embedding_model, "embeddinggemma-300m-bf16");
@@ -278,7 +284,7 @@ mod tests {
         assert_eq!(cfg.rerank_model, "hs-rerank-1");
         assert_eq!(
             cfg.query_expansion_model,
-            "qmd-query-expansion-1.7B-mlx-mixed-4-6"
+            "qmd-query-expansion-1.7B"
         );
         assert!(!cfg.query_expansion_enabled);
         assert!(cfg.use_reranker);
@@ -331,6 +337,37 @@ mod tests {
                 assert_eq!(cfg.memory_max_bytes, 1024);
                 assert_eq!(cfg.memory_purge_grace_days, 7);
                 assert_eq!(cfg.maintenance_interval_minutes, 10);
+            },
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn config_file_overrides_defaults_and_env_overrides_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "embedding:\n  model: file-embed\n  base_url: http://file:1/v1\nrerank:\n  model: file-rerank\n",
+        )
+        .unwrap();
+        with_env_vars(
+            &[
+                ("OPENKB_CONFIG", path.to_str().unwrap()),
+                ("OPENKB_RERANK_MODEL", "env-rerank"),
+            ],
+            || {
+                env::remove_var("EMBEDDING_MODEL");
+                env::remove_var("OPENKB_EMBEDDING_BASE_URL");
+                env::remove_var("OPENAI_BASE_URL");
+                env::remove_var("OPENKB_RERANK_BASE_URL");
+                env::remove_var("OPENKB_EMBEDDING_QUERY_PREFIX");
+                let cfg = Config::from_env();
+                assert_eq!(cfg.embedding_model, "file-embed");
+                assert_eq!(cfg.embedding_base_url, "http://file:1/v1");
+                assert_eq!(cfg.rerank_base_url, "http://file:1/v1");
+                assert_eq!(cfg.rerank_model, "env-rerank");
+                assert_eq!(cfg.embedding_query_prefix, "");
             },
         );
     }

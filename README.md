@@ -26,13 +26,23 @@ openkb install --agent all          # installs HTTP client configs + launchd dae
 
 ### Zero-config model services
 
-Defaults target a local omlx server at `http://127.0.0.1:8001/v1`; the bearer key is resolved from `OPENKB_API_KEY` / `OPENAI_API_KEY`, else `auth.api_key` in `~/.omlx/settings.json` (only for localhost URLs). Every service degrades gracefully to BM25 when unreachable or unauthorized.
+Default models and the server URL live in [`config/defaults.yaml`](config/defaults.yaml), not in the Rust code. To change them, create `~/.config/openkb/config.yaml` (or set `OPENKB_CONFIG`) with only the keys you want to override:
 
-| Purpose | Default model | Env overrides |
+```yaml
+embedding:
+  model: bge-m3-mlx-fp16
+  base_url: http://127.0.0.1:8000/v1
+rerank:
+  model: bge-reranker-v2-m3-ko
+```
+
+Precedence: env var, then user file, then `config/defaults.yaml`. Changing the embedding model changes the vector size, so re-embed after a switch. The defaults target a local omlx server at `http://127.0.0.1:8001/v1`; the bearer key is resolved from `OPENKB_API_KEY` / `OPENAI_API_KEY`, else `auth.api_key` in `~/.omlx/settings.json` (only for localhost URLs). Every service degrades gracefully to BM25 when unreachable or unauthorized.
+
+| Purpose | Default model (from `config/defaults.yaml`) | Env overrides |
 | --- | --- | --- |
 | Embedding | `embeddinggemma-300m-bf16` (768-dim; queries get the `task: search result | query: ` prompt) | `OPENKB_EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `OPENKB_EMBEDDING_QUERY_PREFIX`, `OPENAI_BASE_URL` |
 | Reranker (`POST /rerank`) | `hs-rerank-1` (hindsight-ai, MIT, multilingual cross-encoder) | `OPENKB_RERANK_BASE_URL`, `OPENKB_RERANK_MODEL` |
-| Query expansion (`POST /chat/completions`) | `qmd-query-expansion-1.7B-mlx-mixed-4-6` | `OPENKB_QUERY_EXPANSION_BASE_URL`, `OPENKB_QUERY_EXPANSION_MODEL`, `OPENKB_QUERY_EXPANSION=1` |
+| Query expansion (`POST /chat/completions`) | `qmd-query-expansion-1.7B` | `OPENKB_QUERY_EXPANSION_BASE_URL`, `OPENKB_QUERY_EXPANSION_MODEL`, `OPENKB_QUERY_EXPANSION=1` |
 
 Other env vars: `SEARCH_ROOT`, `SEARCH_DB` (default `~/.cache/openkb/index.sqlite`), `OPENKB_VFS_ROOT` (default `~/.cache/openkb/vfs`), `OPENKB_CACHE_DIR`, `OPENKB_HTTP_PORT`, `SEARCH_RERANKER=false`.
 
