@@ -4,7 +4,7 @@
       "type": "remote",
       "url": "http://127.0.0.1:7777/mcp",
       "enabled": true,
-      "timeout": 15000
+      "timeout": 30000
     }
   }
 }

@@ -93,7 +93,7 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 
 - `skills/openkb/SKILL.md` — agent skill (triggers, workflow, tool table, CLI examples, memory rules); `references/mcp-setup.md` — per-client MCP setup.
 - `integrations/claude/` — Claude Code plugin (`.claude-plugin/plugin.json`, HTTP `.mcp.json`, skill, `/openkb-*` commands, and the `openkb hook` entrypoint for SessionStart, UserPromptSubmit, SubagentStart, PostCompact, and SessionEnd).
-- `integrations/codex/`, `integrations/gemini/` (incl. Gemini extension), `integrations/opencode/`.
+- `integrations/codex/`, `integrations/gemini/` (incl. Gemini extension), `integrations/opencode/` (incl. the `plugins/openkb.js` plugin with the same recall and session snapshots as the Claude hooks).
 - `openkb install --agent all [--dry-run]` merges HTTP remote MCP configs with backups, updates skills/hooks, and installs the launchd daemon (plist at `~/Library/LaunchAgents/com.openkb.serve.plist`). `openkb daemon install|status|restart|uninstall` manages it directly.
 
 ## Resources: documents, crawling, and remote DBs

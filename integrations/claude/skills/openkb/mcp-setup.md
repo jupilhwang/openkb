@@ -75,7 +75,7 @@ Copy `skills/openkb/` to `~/.gemini/skills/openkb/` and add the `GEMINI.md` snip
       "type": "local",
       "command": ["/Users/<you>/.cargo/bin/openkb", "serve"],
       "enabled": true,
-      "timeout": 15000
+      "timeout": 30000
     }
   }
 }

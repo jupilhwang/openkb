@@ -4,7 +4,8 @@
 //! - `SessionStart`: print the project recall pack.
 //! - `UserPromptSubmit`: print openkb hits for the prompt.
 //! - `SubagentStart`: inject openkb hits for the subagent task.
-//! - `PostCompact` / `SessionEnd`: save a per-session snapshot block.
+//! - `PostCompact` / `SessionEnd` / `Stop`: save a per-session snapshot block
+//!   (`SessionEnd` also consolidates memory).
 //!
 //! A hook must never break the agent, so every failure is silent.
 
@@ -22,6 +23,7 @@ use crate::types::{CONSOLIDATION_DECAY_THRESHOLD, CONSOLIDATION_SIMILARITY_THRES
 
 const RECALL_MIN_CHARS: usize = 12;
 const RECALL_TOP_K: usize = 3;
+const RECALL_TIMEOUT_SECS: u64 = 5;
 const PROMPT_CHARS: usize = 200;
 const PROMPTS_KEPT: usize = 15;
 const SUMMARY_CHARS: usize = 2500;
@@ -71,7 +73,7 @@ async fn dispatch(input: &Value, agent: &str) -> Option<String> {
                 .to_string(),
             )
         }
-        "PostCompact" | "SessionEnd" => {
+        "PostCompact" | "SessionEnd" | "Stop" => {
             save_snapshot(input, event, &project, agent);
             None
         }
@@ -103,7 +105,7 @@ async fn recall(query: &str) -> Option<String> {
     let port = std::env::var("OPENKB_HTTP_PORT").unwrap_or_else(|_| "7777".to_string());
     let body: Value = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/openkb/query"))
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(RECALL_TIMEOUT_SECS))
         .json(&json!({"query": query, "top_k": RECALL_TOP_K, "expand": false}))
         .send()
         .await

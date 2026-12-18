@@ -18,11 +18,12 @@ const CLAUDE_CMD_SAVE: &str = include_str!("../../integrations/claude/commands/o
 /// Claude Code hook events routed to `openkb hook`, with timeouts in seconds.
 const CLAUDE_HOOK_EVENTS: [(&str, u32); 5] = [
     ("SessionStart", 10),
-    ("UserPromptSubmit", 5),
-    ("SubagentStart", 5),
+    ("UserPromptSubmit", 10),
+    ("SubagentStart", 10),
     ("PostCompact", 10),
     ("SessionEnd", 10),
 ];
+const OPENCODE_PLUGIN_JS: &str = include_str!("../../integrations/opencode/plugins/openkb.js");
 const CODEX_AGENTS_MD: &str = include_str!("../../integrations/codex/AGENTS.md");
 const GEMINI_MD: &str = include_str!("../../integrations/gemini/GEMINI.md");
 const GEMINI_EXT_JSON: &str = include_str!("../../integrations/gemini/gemini-extension.json");
@@ -227,7 +228,7 @@ impl Installer {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
         let escaped_url = self.mcp_url.replace('\\', "\\\\").replace('"', "\\\"");
         let object = format!(
-            "{{\n      \"type\": \"remote\",\n      \"url\": \"{escaped_url}\",\n      \"enabled\": true,\n      \"timeout\": 15000\n    }}"
+            "{{\n      \"type\": \"remote\",\n      \"url\": \"{escaped_url}\",\n      \"enabled\": true,\n      \"timeout\": 30000\n    }}"
         );
         let content = if existing.trim().is_empty() {
             format!("{{\n  \"mcp\": {{\n    \"openkb\": {object}\n  }}\n}}\n")
@@ -357,7 +358,15 @@ impl Installer {
 
     fn install_opencode(&mut self) -> anyhow::Result<()> {
         let base = self.home.join(".config/opencode");
-        self.upsert_opencode_remote(&base.join("opencode.json"))?;
+        // OpenCode loads both files and writes to opencode.jsonc when it exists.
+        let config = if base.join("opencode.jsonc").exists() {
+            base.join("opencode.jsonc")
+        } else {
+            base.join("opencode.json")
+        };
+        self.upsert_opencode_remote(&config)?;
+        let plugin = OPENCODE_PLUGIN_JS.replace("__OPENKB_BIN__", &self.bin.replace('\\', "\\\\").replace('"', "\\\""));
+        self.write_file(&base.join("plugins/openkb.js"), &plugin, false)?;
         self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
         self.write_file(
             &base.join("skills/openkb/references/mcp-setup.md"),
@@ -606,6 +615,10 @@ mod tests {
         assert!(oc.contains("\"type\": \"remote\""));
         assert!(oc.contains("\"url\": \"http://127.0.0.1:7777/mcp\""));
         assert!(home.path().join(".config/opencode/skills/openkb/SKILL.md").exists());
+        let plugin =
+            std::fs::read_to_string(home.path().join(".config/opencode/plugins/openkb.js")).unwrap();
+        assert!(plugin.contains("const OPENKB_BIN = \"/opt/test/bin/openkb\";"));
+        assert!(!plugin.contains("__OPENKB_BIN__"));
 
         let before = std::fs::read_to_string(&opencode).unwrap();
         let claude_before = std::fs::read_to_string(&claude_md).unwrap();
@@ -650,10 +663,27 @@ mod tests {
         };
         assert_eq!(cmds("UserPromptSubmit"), ["other-tool notify", "/opt/test/bin/openkb hook"]);
         assert_eq!(cmds("SessionEnd"), ["/opt/test/bin/openkb hook"]);
-        assert_eq!(v["hooks"]["SubagentStart"][0]["hooks"][0]["timeout"], 5);
+        assert_eq!(v["hooks"]["SubagentStart"][0]["hooks"][0]["timeout"], 10);
 
         execute(&args(home.path(), "claude", false)).unwrap();
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), text, "second run is a no-op");
+    }
+
+    #[test]
+    fn opencode_prefers_existing_jsonc_config() {
+        let home = tempfile::TempDir::new().unwrap();
+        let base = home.path().join(".config/opencode");
+        std::fs::create_dir_all(&base).unwrap();
+        let json = "{\n  \"plugins\": [\"x\"]\n}\n";
+        std::fs::write(base.join("opencode.json"), json).unwrap();
+        std::fs::write(base.join("opencode.jsonc"), "{\n  // mine\n  \"mcp\": {}\n}\n").unwrap();
+
+        execute(&args(home.path(), "opencode", false)).unwrap();
+
+        let jsonc = std::fs::read_to_string(base.join("opencode.jsonc")).unwrap();
+        assert!(jsonc.contains("\"openkb\": {"), "{jsonc}");
+        assert!(jsonc.contains("// mine"));
+        assert_eq!(std::fs::read_to_string(base.join("opencode.json")).unwrap(), json);
     }
 
     #[test]
@@ -716,7 +746,7 @@ mod tests {
         assert!(oc_text.contains("// keep"));
         assert!(oc_text.contains("\"type\": \"remote\""));
         assert!(!oc_text.contains("\"type\": \"local\""));
-        assert!(oc_text.contains("\"timeout\": 15000"));
+        assert!(oc_text.contains("\"timeout\": 30000"));
     }
 
 }
