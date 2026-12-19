@@ -79,6 +79,7 @@ openkb daemon status
 - Set `tags` such as `["error-pattern"]`, `["user-preference"]`, `["session-snapshot"]` so recall can find them.
 - Keep `SessionSnapshot_latest` concise (< 2000 chars) and overwrite it at phase changes.
 - Record corrections immediately with `ErrorPattern_*` blocks.
+- To verify a prediction/learning later, set `prediction`, `verify_by` (YYYY-MM-DD or RFC 3339), and leave `outcome` unset or `"pending"` until checked. `openkb doctor` reports due items; record the result with `openkb memory update --label <label> --outcome "confirmed|refuted|..."`.
 
 ## References
 

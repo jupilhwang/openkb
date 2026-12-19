@@ -28,6 +28,9 @@ pub(crate) const MIGRATION_COLUMNS: &[(&str, &str)] = &[
     ("archived_at", "TEXT"),
     ("memory_type", "TEXT DEFAULT 'general'"),
     ("durability", "TEXT DEFAULT 'transient'"),
+    ("prediction", "TEXT"),
+    ("verify_by", "TEXT"),
+    ("outcome", "TEXT"),
 ];
 
 /// Tags that protect a block from automatic archival.

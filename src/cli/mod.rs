@@ -116,6 +116,12 @@ mod tests {
             "error-pattern",
             "--durability",
             "candidate",
+            "--prediction",
+            "latency will drop",
+            "--verify-by",
+            "2026-01-02",
+            "--outcome",
+            "pending",
         ])
         .unwrap();
 
@@ -131,6 +137,9 @@ mod tests {
                     importance,
                     memory_type,
                     durability,
+                    prediction,
+                    verify_by,
+                    outcome,
                 } => {
                     assert_eq!(label, "test_block");
                     assert_eq!(content, "hello world");
@@ -141,6 +150,9 @@ mod tests {
                     assert_eq!(*importance, Some(0.8));
                     assert_eq!(memory_type.as_deref(), Some("error-pattern"));
                     assert_eq!(durability.as_deref(), Some("candidate"));
+                    assert_eq!(prediction.as_deref(), Some("latency will drop"));
+                    assert_eq!(verify_by.as_deref(), Some("2026-01-02"));
+                    assert_eq!(outcome.as_deref(), Some("pending"));
                 }
                 other => panic!("expected Set, got {other:?}"),
             },

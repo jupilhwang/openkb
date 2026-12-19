@@ -37,6 +37,12 @@ pub struct MemoryBlock {
     pub durability: String,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Expected future outcome or claim to verify.
+    pub prediction: Option<String>,
+    /// Deadline for verification (YYYY-MM-DD or RFC 3339; stored normalized as RFC 3339 UTC).
+    pub verify_by: Option<String>,
+    /// Observed outcome once verified; unset or "pending" means still open.
+    pub outcome: Option<String>,
     /// Computed field, not stored in DB.
     pub decay_score: f64,
     /// Computed field: count of backlinks (incoming references).
@@ -65,6 +71,9 @@ impl Default for MemoryBlock {
             durability: "transient".to_string(),
             created_at: None,
             updated_at: None,
+            prediction: None,
+            verify_by: None,
+            outcome: None,
             decay_score: 0.0,
             backlink_count: 0,
         }
@@ -97,6 +106,10 @@ pub struct BlockUpdates {
     pub description: Option<String>,
     pub limit: Option<i32>,
     pub tags: Option<Vec<String>>,
+    /// None = unchanged; Some("") clears the field.
+    pub prediction: Option<String>,
+    pub verify_by: Option<String>,
+    pub outcome: Option<String>,
 }
 
 /// Result of a consolidation operation.

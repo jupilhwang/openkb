@@ -65,6 +65,15 @@ pub enum MemoryAction {
         /// Durability level: "transient", "candidate", or "durable".
         #[arg(long)]
         durability: Option<String>,
+        /// Prediction or claim to verify later.
+        #[arg(long)]
+        prediction: Option<String>,
+        /// Verification deadline: YYYY-MM-DD or RFC 3339 timestamp.
+        #[arg(long)]
+        verify_by: Option<String>,
+        /// Observed verification outcome (overrides pending status).
+        #[arg(long)]
+        outcome: Option<String>,
     },
     /// Delete a memory block by label.
     Delete {
@@ -125,6 +134,15 @@ pub enum MemoryAction {
         /// New description.
         #[arg(long)]
         description: Option<String>,
+        /// Prediction or claim to verify later (pass "" to clear).
+        #[arg(long)]
+        prediction: Option<String>,
+        /// Verification deadline: YYYY-MM-DD or RFC 3339 timestamp (pass "" to clear).
+        #[arg(long)]
+        verify_by: Option<String>,
+        /// Observed verification outcome (pass "" to clear).
+        #[arg(long)]
+        outcome: Option<String>,
     },
     /// Replace a substring in a memory block's content.
     Replace {
@@ -233,6 +251,9 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             importance,
             memory_type,
             durability,
+            prediction,
+            verify_by,
+            outcome,
         } => actions::handle_set(
             store,
             label,
@@ -244,6 +265,9 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             *importance,
             memory_type.as_deref(),
             durability.as_deref(),
+            prediction.as_deref(),
+            verify_by.as_deref(),
+            outcome.as_deref(),
             json_output,
         ),
         MemoryAction::Delete { label } => actions::handle_delete(store, label, json_output),
@@ -273,6 +297,9 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             content,
             tags,
             description,
+            prediction,
+            verify_by,
+            outcome,
             ..
         } => actions::handle_update(
             store,
@@ -280,6 +307,9 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             content.as_deref(),
             tags.as_deref(),
             description.as_deref(),
+            prediction.as_deref(),
+            verify_by.as_deref(),
+            outcome.as_deref(),
             json_output,
         ),
         MemoryAction::Replace {
@@ -336,6 +366,9 @@ mod tests {
                 importance: None,
                 memory_type: None,
                 durability: None,
+                prediction: None,
+                verify_by: None,
+                outcome: None,
             },
         };
         execute_with_store(&store, &set_args, false).unwrap();

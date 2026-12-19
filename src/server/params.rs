@@ -149,6 +149,15 @@ pub struct MemoryParams {
     /// Durability level.
     #[schemars(description = "Durability: transient, candidate, durable")]
     pub durability: Option<String>,
+    /// Prediction or claim to verify later.
+    #[schemars(description = "Prediction or claim to verify later")]
+    pub prediction: Option<String>,
+    /// Verification deadline (YYYY-MM-DD or RFC 3339).
+    #[schemars(description = "Verification deadline: YYYY-MM-DD or RFC 3339 timestamp")]
+    pub verify_by: Option<String>,
+    /// Observed verification outcome; unset or 'pending' stays open.
+    #[schemars(description = "Observed verification outcome; unset or 'pending' stays open")]
+    pub outcome: Option<String>,
     /// Dry-run mode for auto-promote.
     #[schemars(description = "Dry-run mode (evaluate but don't promote)")]
     pub dry_run: Option<bool>,

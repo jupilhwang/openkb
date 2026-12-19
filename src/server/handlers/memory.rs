@@ -71,6 +71,15 @@ impl McpServer {
                 if !block.tags.is_empty() {
                     lines.push(format!("**Tags**: {}", block.tags.join(", ")));
                 }
+                if let Some(ref p) = block.prediction {
+                    lines.push(format!("**Prediction**: {p}"));
+                }
+                if let Some(ref v) = block.verify_by {
+                    lines.push(format!("**Verify by**: {v}"));
+                }
+                if let Some(ref o) = block.outcome {
+                    lines.push(format!("**Outcome**: {o}"));
+                }
                 if !block.related_to.is_empty() {
                     lines.push(format!(
                         "**Related**: {}",
@@ -125,6 +134,9 @@ impl McpServer {
             related_to: params.related_to.clone().unwrap_or_default(),
             memory_type: params.memory_type.clone().unwrap_or_default(),
             durability: params.durability.clone().unwrap_or_default(),
+            prediction: params.prediction.clone(),
+            verify_by: params.verify_by.clone(),
+            outcome: params.outcome.clone(),
             ..Default::default()
         };
 
@@ -267,6 +279,15 @@ impl McpServer {
             if let Some(ref tags) = params.tags {
                 block.tags = tags.clone();
             }
+            if let Some(ref v) = params.prediction {
+                block.prediction = Some(v.clone());
+            }
+            if let Some(ref v) = params.verify_by {
+                block.verify_by = Some(v.clone());
+            }
+            if let Some(ref v) = params.outcome {
+                block.outcome = Some(v.clone());
+            }
 
             match store.set_block(&block) {
                 Ok(()) => {
@@ -306,6 +327,9 @@ impl McpServer {
                 description: params.description.clone(),
                 limit: params.limit.map(|l| l as i32),
                 tags: params.tags.clone(),
+                prediction: params.prediction.clone(),
+                verify_by: params.verify_by.clone(),
+                outcome: params.outcome.clone(),
             };
 
             match store.update_block(&label, &updates) {

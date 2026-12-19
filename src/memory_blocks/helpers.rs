@@ -8,7 +8,7 @@
 //! - Filter cloning
 //! - Row-to-block conversion
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use regex::Regex;
 
 use crate::error::{OpenkbError, Result};
@@ -323,6 +323,60 @@ pub(crate) fn clone_base_filters(base: &ListFilters) -> ListFilters {
 }
 
 // ---------------------------------------------------------------------------
+// Verification helpers
+// ---------------------------------------------------------------------------
+
+/// Trim verification text; empty strings become unset.
+pub(crate) fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_verify_by(raw: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
+    let end_of_day = date.and_hms_opt(23, 59, 59)?;
+    Some(end_of_day.and_utc())
+}
+
+/// Parse verification deadline (YYYY-MM-DD means end of that day UTC) and normalize to RFC 3339 UTC.
+pub(crate) fn normalize_verify_by(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = parse_verify_by(trimmed).ok_or_else(|| {
+        OpenkbError::MemoryBlock(format!(
+            "Invalid verify_by '{trimmed}': use YYYY-MM-DD or an RFC 3339 timestamp"
+        ))
+    })?;
+    Ok(Some(parsed.to_rfc3339()))
+}
+
+/// Unset, empty, or "pending" outcome means the prediction is still open.
+pub(crate) fn is_verification_pending(outcome: Option<&str>) -> bool {
+    match outcome.map(str::trim) {
+        None | Some("") => true,
+        Some(s) => s.eq_ignore_ascii_case("pending"),
+    }
+}
+
+pub(crate) fn is_verification_due(
+    verify_by: Option<&str>,
+    outcome: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    if !is_verification_pending(outcome) {
+        return false;
+    }
+    verify_by
+        .and_then(parse_verify_by)
+        .is_some_and(|deadline| deadline <= now)
+}
+
+// ---------------------------------------------------------------------------
 // Row conversion
 // ---------------------------------------------------------------------------
 
@@ -367,6 +421,9 @@ pub(crate) fn row_to_block(row: &rusqlite::Row) -> rusqlite::Result<MemoryBlock>
         durability: row
             .get::<_, String>("durability")
             .unwrap_or_else(|_| "transient".to_string()),
+        prediction: row.get("prediction").unwrap_or(None),
+        verify_by: row.get("verify_by").unwrap_or(None),
+        outcome: row.get("outcome").unwrap_or(None),
         decay_score: 0.0,
         backlink_count: 0,
     })

@@ -10,14 +10,15 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::params;
 
 use crate::error::{OpenkbError, Result};
 use crate::types::DEFAULT_IMPORTANCE;
 
 use super::helpers::{
-    extract_wiki_links, infer_memory_type, row_to_block, truncate_to_limit, validate_label,
+    extract_wiki_links, infer_memory_type, is_verification_due, normalize_optional_text,
+    normalize_verify_by, row_to_block, truncate_to_limit, validate_label,
 };
 use super::types::{BlockUpdates, ListFilters, MemoryBlock};
 use super::MemoryBlockStore;
@@ -103,6 +104,9 @@ impl MemoryBlockStore {
         let archived = existing.as_ref().map(|e| e.archived).unwrap_or(false);
 
         let content = truncate_to_limit(&block.content, block.limit);
+        let prediction = normalize_optional_text(block.prediction.as_deref());
+        let verify_by = normalize_verify_by(block.verify_by.as_deref())?;
+        let outcome = normalize_optional_text(block.outcome.as_deref());
         let tags_json = serde_json::to_string(&block.tags).unwrap_or_else(|_| "[]".to_string());
         let related_json = if block.related_to.is_empty() {
             None
@@ -114,8 +118,9 @@ impl MemoryBlockStore {
             "INSERT OR REPLACE INTO memory_blocks \
              (label, content, description, scope, project, tags, \"limit\", \
               read_only, created_at, updated_at, importance, frequency, \
-              last_accessed, archived, related_to, memory_type, durability) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+              last_accessed, archived, related_to, memory_type, durability, \
+              prediction, verify_by, outcome) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 block.label,
                 content,
@@ -134,6 +139,9 @@ impl MemoryBlockStore {
                 related_json,
                 memory_type,
                 durability,
+                prediction,
+                verify_by,
+                outcome,
             ],
         )?;
 
@@ -265,13 +273,25 @@ impl MemoryBlockStore {
         let new_tags = updates.tags.as_ref().unwrap_or(&block.tags);
         let tags_json = serde_json::to_string(new_tags).unwrap_or_else(|_| "[]".to_string());
         let content = truncate_to_limit(&block.content, new_limit);
+        let new_prediction = match updates.prediction.as_deref() {
+            Some(v) => normalize_optional_text(Some(v)),
+            None => block.prediction.clone(),
+        };
+        let new_verify_by = match updates.verify_by.as_deref() {
+            Some(v) => normalize_verify_by(Some(v))?,
+            None => block.verify_by.clone(),
+        };
+        let new_outcome = match updates.outcome.as_deref() {
+            Some(v) => normalize_optional_text(Some(v)),
+            None => block.outcome.clone(),
+        };
         let now = Utc::now().to_rfc3339();
 
         self.conn.execute(
             "UPDATE memory_blocks \
              SET scope=?1, project=?2, description=?3, \"limit\"=?4, tags=?5, \
-                 content=?6, updated_at=?7 \
-             WHERE label=?8",
+                 content=?6, prediction=?7, verify_by=?8, outcome=?9, updated_at=?10 \
+             WHERE label=?11",
             params![
                 new_scope,
                 new_project,
@@ -279,12 +299,32 @@ impl MemoryBlockStore {
                 new_limit,
                 tags_json,
                 content,
+                new_prediction,
+                new_verify_by,
+                new_outcome,
                 now,
                 label
             ],
         )?;
 
         Ok(())
+    }
+
+    /// List active blocks whose verification deadline has passed and have no outcome yet.
+    pub fn list_due_verifications(&self, now: DateTime<Utc>) -> Result<Vec<MemoryBlock>> {
+        let mut blocks = self.list_blocks(&ListFilters {
+            include_event_logs: true,
+            ..Default::default()
+        })?;
+        blocks.retain(|b| {
+            is_verification_due(b.verify_by.as_deref(), b.outcome.as_deref(), now)
+        });
+        blocks.sort_by(|a, b| {
+            a.verify_by
+                .cmp(&b.verify_by)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        Ok(blocks)
     }
 
     /// Replace first occurrence of `old_str` with `new_str` in a block's content.

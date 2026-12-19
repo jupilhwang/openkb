@@ -7,7 +7,7 @@ Local knowledge and memory engine for AI coding assistants and LLM agents. Singl
 ```bash
 cargo install --path . --force
 
-openkb doctor                       # check LLM services, index, cache, memory counts
+openkb doctor                       # check LLM services, index, cache, memory counts, due verifications
 openkb query "how does auth work"   # smart hybrid: expansion + BM25/vector + rerank
 openkb search "error pattern" --mode hybrid --json
 openkb get ~/Documents/guide.md --lines 1:80 --json
@@ -84,6 +84,8 @@ openkb add --config sources.yaml
 openkb add https://example.com/feed.xml --max-pages 20
 openkb add --url-env OPENKB_DB_URL --table orders --query "SELECT id, total FROM orders"
 openkb list memory --project myproj --json
+openkb memory set --label Prediction_x --content "claim" --prediction "latency drops" --verify-by 2026-01-02
+openkb memory update --label Prediction_x --outcome confirmed
 openkb doctor --json
 openkb serve --http --daemon --port 7777
 openkb install --agent claude,codex,gemini,opencode

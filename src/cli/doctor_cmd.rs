@@ -20,6 +20,14 @@ pub struct ServiceProbe {
 }
 
 #[derive(Debug, Serialize)]
+pub struct DueVerification {
+    pub label: String,
+    pub prediction: Option<String>,
+    pub verify_by: Option<String>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DoctorReport {
     pub cache_dir: String,
     pub db_path: String,
@@ -31,6 +39,7 @@ pub struct DoctorReport {
     pub embeddings_cached: u64,
     pub memory_active: u64,
     pub memory_total: u64,
+    pub verifications_due: Vec<DueVerification>,
 }
 
 fn probe_client() -> reqwest::Client {
@@ -238,15 +247,30 @@ fn count_doc_db(config: &Config) -> (u64, u64) {
     (docs.max(0) as u64, embeddings.max(0) as u64)
 }
 
-fn count_memory(config: &Config) -> (u64, u64) {
+fn inspect_memory(config: &Config) -> (u64, u64, Vec<DueVerification>) {
     let path = config.cache_dir.join("memory.sqlite");
     if !path.exists() {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
-    match MemoryBlockStore::new(&path).and_then(|s| s.get_stats()) {
+    let Ok(store) = MemoryBlockStore::new(&path) else {
+        return (0, 0, Vec::new());
+    };
+    let (active, total) = match store.get_stats() {
         Ok(stats) => (stats.active as u64, stats.total as u64),
         Err(_) => (0, 0),
-    }
+    };
+    let due = store
+        .list_due_verifications(chrono::Utc::now())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| DueVerification {
+            label: b.label,
+            prediction: b.prediction,
+            verify_by: b.verify_by,
+            outcome: b.outcome,
+        })
+        .collect();
+    (active, total, due)
 }
 
 pub async fn build_report(config: &Config) -> DoctorReport {
@@ -257,7 +281,7 @@ pub async fn build_report(config: &Config) -> DoctorReport {
         probe_query_expansion(config, &client)
     );
     let (documents_indexed, embeddings_cached) = count_doc_db(config);
-    let (memory_active, memory_total) = count_memory(config);
+    let (memory_active, memory_total, verifications_due) = inspect_memory(config);
     DoctorReport {
         cache_dir: config.cache_dir.to_string_lossy().into_owned(),
         db_path: config.db_path.to_string_lossy().into_owned(),
@@ -269,6 +293,7 @@ pub async fn build_report(config: &Config) -> DoctorReport {
         embeddings_cached,
         memory_active,
         memory_total,
+        verifications_due,
     }
 }
 
@@ -286,15 +311,25 @@ pub async fn execute(json_output: bool) -> anyhow::Result<()> {
     if json_output {
         formatter::print_json(&json!({"status": "ok", "result": report}));
     } else {
-        let lines = [
+        let mut lines = vec![
             format!("Cache dir: {}", report.cache_dir),
             format!("Index DB: {} (documents={}, embeddings={})", report.db_path, report.documents_indexed, report.embeddings_cached),
             format!("VFS root: {}", report.vfs_root),
             format!("Memory blocks: active={}, total={}", report.memory_active, report.memory_total),
-            format_probe(&report.embedding),
-            format_probe(&report.rerank),
-            format_probe(&report.query_expansion),
+            format!("Verifications due: {}", report.verifications_due.len()),
         ];
+        for v in &report.verifications_due {
+            let prediction = v.prediction.as_deref().unwrap_or("(no prediction)");
+            lines.push(format!(
+                "  - {}: verify_by={}, prediction={}",
+                v.label,
+                v.verify_by.as_deref().unwrap_or("?"),
+                prediction
+            ));
+        }
+        lines.push(format_probe(&report.embedding));
+        lines.push(format_probe(&report.rerank));
+        lines.push(format_probe(&report.query_expansion));
         formatter::print_text(&lines.join("\n"));
     }
     Ok(())
@@ -354,6 +389,42 @@ mod tests {
         let report = build_report(&config).await;
         assert_eq!(report.memory_active, 1);
         assert_eq!(report.memory_total, 1);
+        assert!(report.verifications_due.is_empty());
+    }
+
+    #[tokio::test]
+    async fn report_lists_due_verifications_only_while_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = test_config(dir.path());
+        let store = MemoryBlockStore::new(&config.cache_dir.join("memory.sqlite")).unwrap();
+        let due = crate::memory_blocks::MemoryBlock {
+            label: "prediction_due".to_string(),
+            content: "x".to_string(),
+            prediction: Some("latency will drop".to_string()),
+            verify_by: Some("2020-01-01".to_string()),
+            ..Default::default()
+        };
+        let future = crate::memory_blocks::MemoryBlock {
+            label: "prediction_future".to_string(),
+            content: "y".to_string(),
+            prediction: Some("later".to_string()),
+            verify_by: Some("2999-01-01".to_string()),
+            ..Default::default()
+        };
+        let mut resolved = due.clone();
+        resolved.label = "prediction_resolved".to_string();
+        resolved.outcome = Some("confirmed".to_string());
+        store.set_block(&due).unwrap();
+        store.set_block(&future).unwrap();
+        store.set_block(&resolved).unwrap();
+
+        let report = build_report(&config).await;
+        assert_eq!(report.verifications_due.len(), 1);
+        assert_eq!(report.verifications_due[0].label, "prediction_due");
+        assert_eq!(
+            report.verifications_due[0].prediction.as_deref(),
+            Some("latency will drop")
+        );
     }
 
     #[test]

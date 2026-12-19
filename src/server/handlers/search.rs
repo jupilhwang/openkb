@@ -495,6 +495,9 @@ pub(crate) fn memory_block_to_hit(block: &MemoryBlock, score: f64) -> SearchHit 
             "importance": block.importance,
             "durability": block.durability,
             "memory_type": block.memory_type,
+            "prediction": block.prediction,
+            "verify_by": block.verify_by,
+            "outcome": block.outcome,
             "updated_at": block.updated_at.clone().or_else(|| block.last_accessed.clone()).or_else(|| block.created_at.clone()),
         }),
     }

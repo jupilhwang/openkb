@@ -15,6 +15,9 @@ pub fn block_to_json(block: &MemoryBlock) -> serde_json::Value {
         "importance": block.importance,
         "memory_type": block.memory_type,
         "durability": block.durability,
+        "prediction": block.prediction,
+        "verify_by": block.verify_by,
+        "outcome": block.outcome,
         "frequency": block.frequency,
         "archived": block.archived,
         "created_at": block.created_at,
@@ -45,5 +48,8 @@ mod tests {
         assert_eq!(json_val["content"], "content");
         assert_eq!(json_val["project"], "proj");
         assert_eq!(json_val["importance"], 0.7);
+        assert!(json_val.as_object().unwrap().contains_key("prediction"));
+        assert!(json_val.as_object().unwrap().contains_key("verify_by"));
+        assert!(json_val.as_object().unwrap().contains_key("outcome"));
     }
 }

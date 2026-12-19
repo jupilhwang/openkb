@@ -37,6 +37,18 @@ pub fn format_related_to(related_to: &[serde_json::Value]) -> String {
         .join(", ")
 }
 
+fn push_verification_lines(lines: &mut Vec<String>, block: &MemoryBlock) {
+    if let Some(ref p) = block.prediction {
+        lines.push(format!("**Prediction**: {p}"));
+    }
+    if let Some(ref v) = block.verify_by {
+        lines.push(format!("**Verify by**: {v}"));
+    }
+    if let Some(ref o) = block.outcome {
+        lines.push(format!("**Outcome**: {o}"));
+    }
+}
+
 /// Format a memory block for display (without decay score).
 pub fn format_memory_block(block: &MemoryBlock) -> String {
     let chars_used = block.content.len();
@@ -48,6 +60,7 @@ pub fn format_memory_block(block: &MemoryBlock) -> String {
     if !block.tags.is_empty() {
         lines.push(format!("**Tags**: {}", block.tags.join(", ")));
     }
+    push_verification_lines(&mut lines, block);
     if !block.related_to.is_empty() {
         lines.push(format!(
             "**Related**: {}",
@@ -73,6 +86,7 @@ pub fn format_memory_block_with_decay(block: &MemoryBlock) -> String {
     if !block.tags.is_empty() {
         lines.push(format!("**Tags**: {}", block.tags.join(", ")));
     }
+    push_verification_lines(&mut lines, block);
     if !block.related_to.is_empty() {
         lines.push(format!(
             "**Related**: {}",

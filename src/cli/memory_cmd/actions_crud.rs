@@ -27,6 +27,15 @@ pub fn handle_get(store: &MemoryBlockStore, label: &str, json_output: bool) -> a
         if !block.tags.is_empty() {
             lines.push(format!("Tags: {}", block.tags.join(", ")));
         }
+        if let Some(ref p) = block.prediction {
+            lines.push(format!("Prediction: {p}"));
+        }
+        if let Some(ref v) = block.verify_by {
+            lines.push(format!("Verify by: {v}"));
+        }
+        if let Some(ref o) = block.outcome {
+            lines.push(format!("Outcome: {o}"));
+        }
         lines.push(format!(
             "Size: {}/{} chars",
             block.content.len(),
@@ -55,6 +64,9 @@ pub fn handle_set(
     importance: Option<f64>,
     memory_type: Option<&str>,
     durability: Option<&str>,
+    prediction: Option<&str>,
+    verify_by: Option<&str>,
+    outcome: Option<&str>,
     json_output: bool,
 ) -> anyhow::Result<()> {
     let tags = common::parse_tags(tags_raw)?;
@@ -81,6 +93,15 @@ pub fn handle_set(
     }
     if let Some(d) = durability {
         block.durability = d.to_string();
+    }
+    if let Some(v) = prediction {
+        block.prediction = Some(v.to_string());
+    }
+    if let Some(v) = verify_by {
+        block.verify_by = Some(v.to_string());
+    }
+    if let Some(v) = outcome {
+        block.outcome = Some(v.to_string());
     }
 
     store.set_block(&block)?;
@@ -221,6 +242,9 @@ pub fn handle_update(
     content: Option<&str>,
     tags_raw: Option<&str>,
     description: Option<&str>,
+    prediction: Option<&str>,
+    verify_by: Option<&str>,
+    outcome: Option<&str>,
     json_output: bool,
 ) -> anyhow::Result<()> {
     let tags = common::parse_tags(tags_raw)?;
@@ -238,11 +262,23 @@ pub fn handle_update(
         if let Some(t) = tags {
             updated.tags = t;
         }
+        if let Some(v) = prediction {
+            updated.prediction = Some(v.to_string());
+        }
+        if let Some(v) = verify_by {
+            updated.verify_by = Some(v.to_string());
+        }
+        if let Some(v) = outcome {
+            updated.outcome = Some(v.to_string());
+        }
         store.set_block(&updated)?;
     } else {
         let updates = BlockUpdates {
             description: description.map(|s| s.to_string()),
             tags,
+            prediction: prediction.map(|s| s.to_string()),
+            verify_by: verify_by.map(|s| s.to_string()),
+            outcome: outcome.map(|s| s.to_string()),
             ..Default::default()
         };
         store.update_block(label, &updates)?;
@@ -306,6 +342,9 @@ mod tests {
             Some(0.8),
             Some("general"),
             Some("transient"),
+            None,
+            None,
+            None,
             false,
         )
         .unwrap();
@@ -330,6 +369,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
             false,
         )
         .unwrap();
@@ -349,6 +391,9 @@ mod tests {
             None,
             None,
             Some("not json"),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -425,7 +470,7 @@ mod tests {
             })
             .unwrap();
 
-        handle_update(&store, "updatable", Some("appended"), None, None, false).unwrap();
+        handle_update(&store, "updatable", Some("appended"), None, None, None, None, None, false).unwrap();
         let block = store.get_block("updatable").unwrap().unwrap();
         assert!(block.content.contains("original"));
         assert!(block.content.contains("appended"));

@@ -1095,6 +1095,87 @@ mod tests {
         assert!(non_existent.is_none(), "Non-existent target should not be auto-created");
     }
 
+    #[test]
+    fn verification_fields_roundtrip_and_normalize() {
+        let store = make_store();
+        let mut block = make_block("prediction_1", "claim");
+        block.prediction = Some("  latency drops  ".to_string());
+        block.verify_by = Some("2026-01-02".to_string());
+        block.outcome = Some(" pending ".to_string());
+        store.set_block(&block).unwrap();
+
+        let got = store.get_block("prediction_1").unwrap().unwrap();
+        assert_eq!(got.prediction.as_deref(), Some("latency drops"));
+        assert_eq!(
+            got.verify_by.as_deref(),
+            Some("2026-01-02T23:59:59+00:00")
+        );
+        assert_eq!(got.outcome.as_deref(), Some("pending"));
+    }
+
+    #[test]
+    fn invalid_verify_by_is_rejected() {
+        let store = make_store();
+        let mut block = make_block("bad_deadline", "claim");
+        block.verify_by = Some("not-a-date".to_string());
+        assert!(store.set_block(&block).is_err());
+
+        store.set_block(&make_block("valid", "claim")).unwrap();
+        let updates = BlockUpdates {
+            verify_by: Some("not-a-date".to_string()),
+            ..Default::default()
+        };
+        assert!(store.update_block("valid", &updates).is_err());
+    }
+
+    #[test]
+    fn update_can_clear_verification_fields() {
+        let store = make_store();
+        let mut block = make_block("clearable", "claim");
+        block.prediction = Some("p".to_string());
+        block.verify_by = Some("2020-01-01".to_string());
+        block.outcome = Some("pending".to_string());
+        store.set_block(&block).unwrap();
+
+        let updates = BlockUpdates {
+            prediction: Some(String::new()),
+            verify_by: Some(String::new()),
+            outcome: Some("confirmed".to_string()),
+            ..Default::default()
+        };
+        store.update_block("clearable", &updates).unwrap();
+        let got = store.get_block("clearable").unwrap().unwrap();
+        assert!(got.prediction.is_none());
+        assert!(got.verify_by.is_none());
+        assert_eq!(got.outcome.as_deref(), Some("confirmed"));
+    }
+
+    #[test]
+    fn list_due_verifications_returns_only_open_past_deadlines() {
+        let store = make_store();
+        let mut due = make_block("due_a", "claim");
+        due.verify_by = Some("2020-01-01".to_string());
+        store.set_block(&due).unwrap();
+
+        let mut explicit_pending = make_block("due_b", "claim");
+        explicit_pending.verify_by = Some("2020-01-02".to_string());
+        explicit_pending.outcome = Some("pending".to_string());
+        store.set_block(&explicit_pending).unwrap();
+
+        let mut resolved = make_block("resolved", "claim");
+        resolved.verify_by = Some("2020-01-01".to_string());
+        resolved.outcome = Some("confirmed".to_string());
+        store.set_block(&resolved).unwrap();
+
+        let mut future = make_block("future", "claim");
+        future.verify_by = Some("2999-01-01".to_string());
+        store.set_block(&future).unwrap();
+
+        let due_blocks = store.list_due_verifications(Utc::now()).unwrap();
+        let labels: Vec<&str> = due_blocks.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["due_a", "due_b"]);
+    }
+
     // -- WikiLink extraction re-exported for direct testing --
 
     #[test]
