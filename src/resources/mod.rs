@@ -4,6 +4,7 @@
 //! crawls, and shallow git clones. Records (including watch intervals) are
 //! persisted in `{vfs_root}/.meta/resources.json`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use crate::vfs::{VfsError, VirtualFs};
 
 mod convert;
 mod crawl;
-mod db;
+pub(crate) mod db;
 mod sources;
 
 pub use convert::{csv_to_markdown, extract_html, json_to_text, rows_to_markdown_table};
@@ -37,6 +38,8 @@ pub enum ResourceError {
     InvalidTarget(String),
     #[error("database error: {0}")]
     Database(String),
+    #[error("connector plugin error: {0}")]
+    Plugin(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,9 +61,15 @@ pub struct ResourceRecord {
     pub content_hash: Option<String>,
     #[serde(default)]
     pub options: Option<serde_json::Value>,
+    /// Connector id used to ingest/refresh this resource.
+    #[serde(default)]
+    pub connector: Option<String>,
+    /// Connector-owned cursor/checkpoint state for incremental refresh.
+    #[serde(default)]
+    pub state: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct IngestOptions {
     pub to: Option<String>,
     pub description: String,
@@ -77,6 +86,8 @@ pub struct IngestOptions {
     pub url_env: Option<String>,
     pub db_url: Option<String>,
     pub exclude: Vec<String>,
+    pub connector: Option<String>,
+    pub params: BTreeMap<String, serde_json::Value>,
 }
 
 impl IngestOptions {
@@ -92,6 +103,8 @@ impl IngestOptions {
             "table": self.table,
             "url_env": self.url_env,
             "exclude": self.exclude,
+            "connector": self.connector,
+            "params": self.params,
         })
     }
 
@@ -113,6 +126,16 @@ impl IngestOptions {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            connector: get_str("connector"),
+            params: v
+                .get("params")
+                .and_then(|x| x.as_object())
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -213,10 +236,12 @@ fn new_record(
         last_modified: None,
         content_hash: None,
         options: None,
+        connector: None,
+        state: None,
     }
 }
 
-fn ensure_resources_prefix(rel: String) -> String {
+pub(crate) fn ensure_resources_prefix(rel: String) -> String {
     if rel == "resources" || rel.starts_with("resources/") {
         rel
     } else if rel.is_empty() {
@@ -258,13 +283,6 @@ fn copy_dir_into(
     Ok(())
 }
 
-fn is_git_source(source: &str) -> bool {
-    source.starts_with("git@")
-        || source.starts_with("ssh://")
-        || source.starts_with("git://")
-        || source.ends_with(".git")
-}
-
 fn derive_repo_name(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     let last = trimmed.rsplit(['/', ':']).next().unwrap_or("repo");
@@ -281,59 +299,7 @@ pub async fn ingest(
     source: &str,
     opts: &IngestOptions,
 ) -> Result<ResourceRecord, ResourceError> {
-    let resolved = if let Some(env_name) = opts.url_env.as_deref() {
-        std::env::var(env_name).map_err(|_| {
-            ResourceError::InvalidTarget(format!("environment variable '{env_name}' is not set"))
-        })?
-    } else if let Some(db_url) = opts.db_url.as_deref() {
-        db_url.to_string()
-    } else {
-        source.trim().to_string()
-    };
-    let trimmed = resolved.trim();
-    let mut record = if trimmed.starts_with("sqlite://")
-        || trimmed.starts_with("postgres://")
-        || trimmed.starts_with("postgresql://")
-    {
-        db::ingest_db(vfs, trimmed, opts).await?
-    } else if trimmed.starts_with("mysql://") {
-        return Err(ResourceError::UnsupportedSource(
-            "mysql:// is not supported in this build; use sqlite:// or postgres://".into(),
-        ));
-    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        ingest_url_with_opts(
-            vfs,
-            trimmed,
-            opts.site,
-            opts.to.as_deref(),
-            &opts.description,
-            opts,
-            None,
-        )
-        .await?
-    } else if is_git_source(trimmed) {
-        ingest_git_with_excludes(
-            vfs,
-            trimmed,
-            opts.to.as_deref(),
-            &opts.description,
-            &opts.exclude,
-        )?
-    } else if trimmed.contains("://") {
-        return Err(ResourceError::UnsupportedSource(trimmed.to_string()));
-    } else {
-        ingest_local_with_excludes(
-            vfs,
-            Path::new(trimmed),
-            opts.to.as_deref(),
-            &opts.description,
-            &opts.exclude,
-        )?
-    };
-    record.tags = opts.tags.clone();
-    record.watch_interval = opts.watch_interval;
-    record.options = Some(opts.to_stored_json());
-    Ok(record)
+    crate::connectors::ingest(vfs, source, opts).await
 }
 
 pub fn ingest_local(
@@ -750,90 +716,7 @@ pub async fn refresh_due(
     store: &ResourceStore,
     now: i64,
 ) -> Result<Vec<ResourceRecord>, ResourceError> {
-    let mut refreshed = Vec::new();
-    for record in store.list()? {
-        if record.watch_interval <= 0.0 {
-            continue;
-        }
-        let interval_secs = (record.watch_interval * 60.0) as i64;
-        if record.last_refreshed + interval_secs > now {
-            continue;
-        }
-        let opts = record
-            .options
-            .as_ref()
-            .map(IngestOptions::from_stored_json)
-            .unwrap_or_default();
-        let uri_rel = record
-            .uri
-            .strip_prefix("viking://")
-            .unwrap_or(&record.uri)
-            .to_string();
-        let mut updated = match record.kind.as_str() {
-            "file" | "dir" => ingest_local_with_excludes(
-                vfs,
-                Path::new(&record.source),
-                Some(&record.uri),
-                &record.description,
-                &opts.exclude,
-            )?,
-            "git" => ingest_git_with_excludes(
-                vfs,
-                &record.source,
-                Some(&record.uri),
-                &record.description,
-                &opts.exclude,
-            )?,
-            "url" | "feed" | "sitemap" => {
-                ingest_url_with_opts(
-                    vfs,
-                    &record.source,
-                    false,
-                    Some(&uri_rel),
-                    &record.description,
-                    &opts,
-                    Some(&record),
-                )
-                .await?
-            }
-            "site" => {
-                crawl::crawl_site(
-                    vfs,
-                    &record.source,
-                    Some(&uri_rel),
-                    &record.description,
-                    &crawl_options_from(&opts),
-                )
-                .await?
-                .record
-            }
-            "db" => {
-                let db_source = if let Some(env_name) = opts.url_env.as_deref() {
-                    std::env::var(env_name).map_err(|_| {
-                        ResourceError::InvalidTarget(format!(
-                            "environment variable '{env_name}' is not set"
-                        ))
-                    })?
-                } else {
-                    record.source.clone()
-                };
-                let mut db_opts = opts.clone();
-                db_opts.to = Some(uri_rel.clone());
-                db_opts.description = record.description.clone();
-                db_opts.tags = record.tags.clone();
-                db_opts.watch_interval = record.watch_interval;
-                db::ingest_db(vfs, &db_source, &db_opts).await?
-            }
-            _ => continue,
-        };
-        updated.tags = record.tags.clone();
-        updated.watch_interval = record.watch_interval;
-        updated.last_refreshed = now;
-        updated.options = record.options.clone();
-        store.upsert(updated.clone())?;
-        refreshed.push(updated);
-    }
-    Ok(refreshed)
+    crate::connectors::refresh_due(vfs, store, now).await
 }
 
 #[cfg(test)]
@@ -1007,6 +890,8 @@ mod tests {
             last_modified: None,
             content_hash: None,
             options: None,
+            connector: None,
+            state: None,
         };
         store.upsert(rec.clone()).unwrap();
         store.upsert(rec.clone()).unwrap();

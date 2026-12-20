@@ -34,7 +34,7 @@ stdio `openkb serve` remains only as a fallback (single client, no shared daemon
 }
 ```
 
-Copy `skills/openkb/` to `~/.config/opencode/skills/openkb/`. Existing slim plugin hooks call the same `openkb` CLI.
+Copy the openkb skill to `~/.config/opencode/skills/openkb/`. Existing slim plugin hooks call the same `openkb` CLI.
 
 ## Claude Code
 
@@ -62,7 +62,7 @@ The bundled Claude Code plugin (`integrations/claude/`) ships the same remote `.
 url = "http://127.0.0.1:7777/mcp"
 ```
 
-Place `skills/openkb/SKILL.md` at `~/.codex/skills/openkb/SKILL.md` and add the instructions snippet to `~/.codex/AGENTS.md`.
+Place the openkb skill at `~/.codex/skills/openkb/SKILL.md` and add the instructions snippet to `~/.codex/AGENTS.md`.
 
 ## Gemini CLI
 
@@ -78,7 +78,7 @@ Place `skills/openkb/SKILL.md` at `~/.codex/skills/openkb/SKILL.md` and add the 
 }
 ```
 
-Copy `skills/openkb/` to `~/.gemini/skills/openkb/`, add the `GEMINI.md` snippet, and use the extension bundle in `integrations/gemini/` (`~/.gemini/extensions/openkb/`).
+Copy the openkb skill to `~/.gemini/skills/openkb/`, add the `GEMINI.md` snippet, and use the extension bundle in `integrations/gemini/` (`~/.gemini/extensions/openkb/`).
 
 ## Streamable HTTP protocol notes
 

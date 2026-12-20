@@ -387,6 +387,8 @@ impl McpServer {
             url_env: p.url_env.clone(),
             db_url: p.db_url.clone(),
             exclude: p.exclude.clone(),
+            connector: p.connector.clone(),
+            params: p.params.clone(),
         };
         match super::workspace::ingest_from_params(&self.state.config, &ws).await {
             Ok(record) => {
@@ -854,6 +856,8 @@ mod tests {
                 last_modified: None,
                 content_hash: None,
                 options: None,
+                connector: None,
+                state: None,
             })
             .unwrap();
         server.state.indexing_complete.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1061,6 +1065,8 @@ mod tests {
                 url_env: None,
                 db_url: None,
                 exclude: None,
+                connector: None,
+                params: None,
             })
             .await;
         let v: Value = serde_json::from_str(&out).unwrap();

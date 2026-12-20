@@ -363,6 +363,15 @@ pub struct AgentAddParams {
     /// File/directory names to skip during directory ingest (repeatable).
     #[schemars(description = "File or directory names to exclude (repeatable)")]
     pub exclude: Option<Vec<String>>,
+    /// Connector id (built-in or external plugin).
+    #[schemars(description = "Connector id (built-in or external plugin)")]
+    pub connector: Option<String>,
+    /// Connector-specific options as a JSON object.
+    #[schemars(
+        description = "Connector-specific options (JSON object)",
+        schema_with = "schema_overrides::any_value_schema"
+    )]
+    pub params: Option<serde_json::Value>,
 }
 
 /// Parameters for the `openkb_list` tool.
@@ -468,6 +477,15 @@ pub struct WorkspaceParams {
     /// File/directory names to skip during directory ingest (repeatable).
     #[schemars(description = "File or directory names to exclude (repeatable)")]
     pub exclude: Option<Vec<String>>,
+    /// Connector id (built-in or external plugin).
+    #[schemars(description = "Connector id (built-in or external plugin)")]
+    pub connector: Option<String>,
+    /// Connector-specific options as a JSON object.
+    #[schemars(
+        description = "Connector-specific options (JSON object)",
+        schema_with = "schema_overrides::any_value_schema"
+    )]
+    pub params: Option<serde_json::Value>,
 }
 
 /// Parameters for the `ctx_execute` tool.

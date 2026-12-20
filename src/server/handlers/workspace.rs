@@ -202,12 +202,22 @@ pub(crate) async fn ingest_from_params(
 ) -> Result<crate::resources::ResourceRecord, String> {
     let vfs = VirtualFs::new(config.vfs_root.clone());
     let store = ResourceStore::new(vfs.root());
+    let connector = params.connector.clone();
+    let params_map: std::collections::BTreeMap<String, serde_json::Value> = match &params.params {
+        Some(serde_json::Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(_) => return Err("'params' must be a JSON object".to_string()),
+        None => Default::default(),
+    };
     let source = params
         .source
         .as_deref()
         .or(params.path.as_deref())
         .unwrap_or("");
-    if source.is_empty() && params.db_url.is_none() && params.url_env.is_none() {
+    if source.is_empty()
+        && params.db_url.is_none()
+        && params.url_env.is_none()
+        && connector.is_none()
+    {
         return Err("'source' is required".to_string());
     }
     let opts = IngestOptions {
@@ -226,6 +236,8 @@ pub(crate) async fn ingest_from_params(
         url_env: params.url_env.clone(),
         db_url: params.db_url.clone(),
         exclude: params.exclude.clone().unwrap_or_default(),
+        connector,
+        params: params_map,
     };
     let record = resources::ingest(&vfs, source, &opts)
         .await
@@ -525,6 +537,8 @@ mod tests {
             url_env: None,
             db_url: None,
             exclude: None,
+            connector: None,
+            params: None,
         }
     }
 
@@ -607,6 +621,39 @@ mod tests {
 
         let out = server.handle_workspace(params("resources")).await;
         assert!(out.contains("local file"), "got: {out}");
+    }
+
+    #[tokio::test]
+    async fn workspace_ingest_external_plugin_with_params() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = server_with_root(dir.path());
+        let script = dir.path().join("plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+input=$(cat)
+case "$input" in *'"bucket":"b1"'*) ;; *) echo "missing bucket" >&2; exit 9;; esac
+printf '%s\n' '{"type":"file","path":"hello.md","content":"hello plugin"}'
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut ingest = params("ingest");
+        ingest.connector = Some(script.to_string_lossy().into_owned());
+        ingest.params = Some(serde_json::json!({"bucket": "b1"}));
+        ingest.to = Some("resources/plug".to_string());
+        ingest.description = Some("plugin resource".to_string());
+        let out = server.handle_workspace(ingest).await;
+        assert!(out.contains("✅"), "got: {out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("vfs/resources/plug/hello.md")).unwrap(),
+            "hello plugin"
+        );
     }
 
     #[tokio::test]

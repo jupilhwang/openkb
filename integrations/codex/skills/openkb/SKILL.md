@@ -12,7 +12,7 @@ Use `openkb` whenever an answer depends on **stored knowledge** rather than the 
 - **Session start**: call `openkb_memory` with `{"action":"recall","trigger":"session_start"}` (or run `openkb memory recall --trigger session_start`) to load snapshots, preferences, error patterns, and PDCA state.
 - **Questions about docs / past work**: call `openkb_search` (fast, structured) or `openkb_query` (best quality: lex/vec/hyde expansion + RRF + reranker).
 - **Need full text / exact lines / a chunk**: call `openkb_get` on the URI/path/id/label returned by search.
-- **New knowledge to ingest**: `openkb_add` for local files/directories, URLs, crawled sites, sitemap/RSS feeds, or read-only `sqlite://` / `postgres://` sources.
+- **New knowledge to ingest**: `openkb_add` / `openkb add` for local files/directories, URLs, crawled sites, sitemap/RSS feeds, sqlite/postgres, UpNote (`upnote://`), or external connector plugins (`connector` + `params`).
 - **Discover what exists**: `openkb_list` with `kind: resources|docs|memory|all`.
 - **Durable facts**: `openkb_memory` with `action: remember` (or `set`), `distill`, or `handoff`.
 
@@ -65,6 +65,8 @@ openkb get ~/Documents/guide.md --lines 20:60 --json
 openkb add notes.md --description "project notes" --tags '["docs"]'
 openkb add https://example.com --site --depth 1 --max-pages 20 --delay-ms 500
 openkb add --db-url sqlite:///tmp/app.db --table users --description "users"
+openkb add upnote:// --to resources/upnote --watch-interval 60
+openkb add --connector myplugin --option bucket=notes source://value --to resources/notes
 openkb list resources --json
 openkb memory recall --trigger session_start
 openkb memory set --label ErrorPattern_x --content "..." --tags '["error-pattern"]'
@@ -79,6 +81,7 @@ openkb daemon status
 - Set `tags` such as `["error-pattern"]`, `["user-preference"]`, `["session-snapshot"]` so recall can find them.
 - Keep `SessionSnapshot_latest` concise (< 2000 chars) and overwrite it at phase changes.
 - Record corrections immediately with `ErrorPattern_*` blocks.
+- To verify a prediction/learning later, set `prediction`, `verify_by` (YYYY-MM-DD or RFC 3339), and leave `outcome` unset or `"pending"` until checked. `openkb doctor` reports due items; record the result with `openkb memory update --label <label> --outcome "confirmed|refuted|..."`.
 
 ## References
 

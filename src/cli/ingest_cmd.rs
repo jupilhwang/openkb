@@ -72,6 +72,12 @@ pub struct IngestArgs {
     /// File or directory name to skip during directory ingest (repeatable).
     #[arg(long)]
     pub exclude: Vec<String>,
+    /// Connector id (built-in or external plugin).
+    #[arg(long)]
+    pub connector: Option<String>,
+    /// Connector-specific option as key=value (repeatable).
+    #[arg(long = "option")]
+    pub options: Vec<String>,
 }
 
 pub async fn execute(args: &IngestArgs, json_output: bool) -> anyhow::Result<()> {
@@ -155,12 +161,12 @@ fn build_jobs(args: &IngestArgs) -> anyhow::Result<Vec<(String, IngestOptions)>>
         }
     }
     sources.extend(args.sources.iter().cloned());
-    if sources.is_empty() && args.db_url.is_some() {
+    if sources.is_empty()
+        && (args.db_url.is_some() || args.url_env.is_some() || args.connector.is_some())
+    {
         sources.push(String::new());
     }
-    if sources.is_empty() && args.url_env.is_some() {
-        sources.push(String::new());
-    }
+    let params = common::parse_connector_params(&args.options)?;
     for source in sources {
         jobs.push((
             source,
@@ -180,6 +186,8 @@ fn build_jobs(args: &IngestArgs) -> anyhow::Result<Vec<(String, IngestOptions)>>
                 url_env: args.url_env.clone(),
                 db_url: args.db_url.clone(),
                 exclude: args.exclude.clone(),
+                connector: args.connector.clone(),
+                params: params.clone(),
             },
         ));
     }
@@ -210,6 +218,8 @@ mod tests {
             url_env: None,
             db_url: None,
             exclude: vec![],
+            connector: None,
+            options: vec![],
         }
     }
 
@@ -317,4 +327,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn connector_and_option_flags_build_jobs() {
+        let mut args = base_args();
+        args.source_pos = Some("upnote://General Space".into());
+        args.connector = Some("upnote".into());
+        args.options = vec!["bucket=my-bucket".into(), "recursive=true".into()];
+        let jobs = build_jobs(&args).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].0, "upnote://General Space");
+        assert_eq!(jobs[0].1.connector.as_deref(), Some("upnote"));
+        assert_eq!(jobs[0].1.params["bucket"], serde_json::json!("my-bucket"));
+        assert_eq!(jobs[0].1.params["recursive"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn connector_without_source_builds_empty_source_job() {
+        let mut args = base_args();
+        args.connector = Some("upnote".into());
+        let jobs = build_jobs(&args).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].0, "");
+        assert_eq!(jobs[0].1.connector.as_deref(), Some("upnote"));
+    }
+
+    #[test]
+    fn invalid_option_reports_error() {
+        let mut args = base_args();
+        args.source_pos = Some("upnote://".into());
+        args.connector = Some("upnote".into());
+        args.options = vec!["missing-equals".into()];
+        assert!(build_jobs(&args).is_err());
+    }
 }

@@ -8,8 +8,18 @@ use serde_json::{json, Value};
 use crate::cli::daemon_cmd::install_launchd_agent;
 use crate::config::Config;
 
-const SKILL_MD: &str = include_str!("../../skills/openkb/SKILL.md");
-const MCP_SETUP_MD: &str = include_str!("../../skills/openkb/references/mcp-setup.md");
+const CLAUDE_SKILL_MD: &str =
+    include_str!("../../integrations/claude/skills/openkb/SKILL.md");
+const CODEX_SKILL_MD: &str =
+    include_str!("../../integrations/codex/skills/openkb/SKILL.md");
+const GEMINI_SKILL_MD: &str =
+    include_str!("../../integrations/gemini/skills/openkb/SKILL.md");
+const OPENCODE_SKILL_MD: &str =
+    include_str!("../../integrations/opencode/skills/openkb/SKILL.md");
+const CLAUDE_MCP_SETUP_MD: &str =
+    include_str!("../../integrations/claude/skills/openkb/mcp-setup.md");
+const OPENCODE_MCP_SETUP_MD: &str =
+    include_str!("../../integrations/opencode/skills/openkb/mcp-setup.md");
 const CLAUDE_INSTRUCTIONS: &str = include_str!("../../integrations/claude/instructions/openkb.md");
 const CLAUDE_PLUGIN_JSON: &str = include_str!("../../integrations/claude/.claude-plugin/plugin.json");
 const CLAUDE_CMD_SEARCH: &str = include_str!("../../integrations/claude/commands/openkb-search.md");
@@ -305,10 +315,10 @@ impl Installer {
             self.merge_mcp_server_json(&legacy_claude_json, entry.clone())?;
         }
         self.append_marked(&base.join("CLAUDE.md"), CLAUDE_INSTRUCTIONS)?;
-        self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
+        self.write_file(&base.join("skills/openkb/SKILL.md"), CLAUDE_SKILL_MD, false)?;
         self.write_file(
             &base.join("skills/openkb/references/mcp-setup.md"),
-            MCP_SETUP_MD,
+            CLAUDE_MCP_SETUP_MD,
             false,
         )?;
         let plugin = base.join("plugins/openkb");
@@ -317,7 +327,7 @@ impl Installer {
             "mcpServers": {"openkb": {"type": "http", "url": self.mcp_url}}
         }))? + "\n";
         self.write_file(&plugin.join(".mcp.json"), &mcp_json, false)?;
-        self.write_file(&plugin.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
+        self.write_file(&plugin.join("skills/openkb/SKILL.md"), CLAUDE_SKILL_MD, false)?;
         self.write_file(&plugin.join("commands/openkb-search.md"), CLAUDE_CMD_SEARCH, false)?;
         self.write_file(&plugin.join("commands/openkb-recall.md"), CLAUDE_CMD_RECALL, false)?;
         self.write_file(&plugin.join("commands/openkb-save.md"), CLAUDE_CMD_SAVE, false)?;
@@ -328,7 +338,7 @@ impl Installer {
         let base = self.home.join(".codex");
         self.upsert_codex_http(&base.join("config.toml"))?;
         self.append_marked(&base.join("AGENTS.md"), CODEX_AGENTS_MD)?;
-        self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
+        self.write_file(&base.join("skills/openkb/SKILL.md"), CODEX_SKILL_MD, false)?;
         Ok(())
     }
 
@@ -338,7 +348,7 @@ impl Installer {
         self.merge_mcp_server_json(&base.join("settings.json"), entry.clone())?;
         self.merge_mcp_server_json(&base.join("config/mcp_config.json"), entry)?;
         self.append_marked(&base.join("GEMINI.md"), GEMINI_MD)?;
-        self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
+        self.write_file(&base.join("skills/openkb/SKILL.md"), GEMINI_SKILL_MD, false)?;
         let ext = base.join("extensions/openkb");
         let ext_json = serde_json::to_string_pretty(&json!({
             "name": "openkb",
@@ -352,7 +362,7 @@ impl Installer {
         self.write_file(&ext.join("GEMINI.md"), GEMINI_MD, false)?;
         self.write_file(&ext.join("commands/openkb-search.toml"), GEMINI_CMD_SEARCH, false)?;
         self.write_file(&ext.join("commands/openkb-recall.toml"), GEMINI_CMD_RECALL, false)?;
-        self.write_file(&ext.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
+        self.write_file(&ext.join("skills/openkb/SKILL.md"), GEMINI_SKILL_MD, false)?;
         Ok(())
     }
 
@@ -367,10 +377,10 @@ impl Installer {
         self.upsert_opencode_remote(&config)?;
         let plugin = OPENCODE_PLUGIN_JS.replace("__OPENKB_BIN__", &self.bin.replace('\\', "\\\\").replace('"', "\\\""));
         self.write_file(&base.join("plugins/openkb.js"), &plugin, false)?;
-        self.write_file(&base.join("skills/openkb/SKILL.md"), SKILL_MD, false)?;
+        self.write_file(&base.join("skills/openkb/SKILL.md"), OPENCODE_SKILL_MD, false)?;
         self.write_file(
             &base.join("skills/openkb/references/mcp-setup.md"),
-            MCP_SETUP_MD,
+            OPENCODE_MCP_SETUP_MD,
             false,
         )?;
         Ok(())

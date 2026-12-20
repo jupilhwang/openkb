@@ -88,6 +88,12 @@ pub struct WorkspaceArgs {
     /// File or directory name to skip during directory ingest (repeatable).
     #[arg(long)]
     pub exclude: Vec<String>,
+    /// Connector id (built-in or external plugin).
+    #[arg(long)]
+    pub connector: Option<String>,
+    /// Connector-specific option as key=value (repeatable).
+    #[arg(long = "option")]
+    pub options: Vec<String>,
 }
 
 /// Execute the workspace subcommand.
@@ -140,6 +146,15 @@ pub fn execute_with_config(
         } else {
             Some(args.exclude.clone())
         },
+        connector: args.connector.clone(),
+        params: {
+            let map = crate::cli::common::parse_connector_params(&args.options)?;
+            if map.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Object(map.into_iter().collect()))
+            }
+        },
     };
     let rt = tokio::runtime::Runtime::new()?;
     let output = rt.block_on(execute_workspace(config, &params));
@@ -183,6 +198,8 @@ mod tests {
             url_env: None,
             db_url: None,
             exclude: vec![],
+            connector: None,
+            options: vec![],
         }
     }
 
@@ -234,6 +251,32 @@ mod tests {
         let cli = Cli::try_parse_from(["openkb", "workspace", "--action", "skills"]).unwrap();
         match cli.command {
             crate::cli::Commands::Workspace(ref a) => assert_eq!(a.action, "skills"),
+            other => panic!("expected Workspace, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_cli_parses_connector_options() {
+        use crate::cli::Cli;
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "openkb",
+            "workspace",
+            "--action",
+            "ingest",
+            "--connector",
+            "s3",
+            "--option",
+            "region=us-east-1",
+            "--option",
+            "recursive=true",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::cli::Commands::Workspace(ref a) => {
+                assert_eq!(a.connector.as_deref(), Some("s3"));
+                assert_eq!(a.options.len(), 2);
+            }
             other => panic!("expected Workspace, got {other:?}"),
         }
     }

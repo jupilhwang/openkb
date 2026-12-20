@@ -513,6 +513,8 @@ pub async fn crawl_site(
             last_modified: None,
             content_hash: None,
             options: None,
+            connector: None,
+            state: None,
         },
         written,
         skipped_unchanged: skipped,

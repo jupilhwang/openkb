@@ -38,6 +38,10 @@ pub struct SourcedIngest {
     pub url_env: Option<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    #[serde(default, alias = "type")]
+    pub connector: Option<String>,
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl SourcedIngest {
@@ -58,6 +62,8 @@ impl SourcedIngest {
             url_env: self.url_env,
             db_url: None,
             exclude: self.exclude,
+            connector: self.connector,
+            params: self.params,
         };
         (self.source, opts)
     }
@@ -135,5 +141,28 @@ sources:
     fn rejects_missing_source() {
         assert!(parse_sources("sources:\n  - description: nope\n").is_err());
         assert!(parse_sources("sources:\n  - source: ''\n").is_err());
+    }
+
+    #[test]
+    fn parses_connector_type_alias_and_params() {
+        let raw = r#"
+sources:
+  - type: s3
+    source: s3://bucket/prefix
+    params:
+      region: us-east-1
+      recursive: true
+  - connector: upnote
+    source: upnote://General Space
+    to: resources/upnote
+"#;
+        let list = parse_sources(raw).unwrap();
+        assert_eq!(list[0].connector.as_deref(), Some("s3"));
+        assert_eq!(list[0].params["region"], serde_json::json!("us-east-1"));
+        assert_eq!(list[0].params["recursive"], serde_json::json!(true));
+        let (source, opts) = list.into_iter().next().unwrap().into_parts();
+        assert_eq!(source, "s3://bucket/prefix");
+        assert_eq!(opts.connector.as_deref(), Some("s3"));
+        assert_eq!(opts.params["region"], serde_json::json!("us-east-1"));
     }
 }

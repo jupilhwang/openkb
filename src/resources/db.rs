@@ -230,6 +230,8 @@ fn write_db_record(
         last_modified: None,
         content_hash: None,
         options: None,
+        connector: Some("db".into()),
+        state: None,
     })
 }
 

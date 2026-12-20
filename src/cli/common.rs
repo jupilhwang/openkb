@@ -3,6 +3,7 @@
 //! Single source of truth for `MemoryBlockStore` initialization,
 //! tag/related-to parsing, and text preview truncation.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::memory_blocks::MemoryBlockStore;
@@ -71,6 +72,26 @@ pub fn parse_tags(raw: Option<&str>) -> anyhow::Result<Option<Vec<String>>> {
         }
         _ => anyhow::bail!("--tags must be a JSON array, got: {s}"),
     }
+}
+
+/// Parse repeatable `key=value` connector options; values may be JSON or strings.
+pub fn parse_connector_params(
+    raw: &[String],
+) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
+    let mut out = BTreeMap::new();
+    for item in raw {
+        let (key, value) = item
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("connector option must be key=value, got: {item}"))?;
+        let key = key.trim();
+        if key.is_empty() {
+            anyhow::bail!("connector option key cannot be empty: {item}");
+        }
+        let parsed = serde_json::from_str(value)
+            .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+        out.insert(key.to_string(), parsed);
+    }
+    Ok(out)
 }
 
 /// Parse a `--related-to` JSON array string into a `Vec<serde_json::Value>`.

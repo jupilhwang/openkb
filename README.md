@@ -13,6 +13,8 @@ openkb search "error pattern" --mode hybrid --json
 openkb get ~/Documents/guide.md --lines 1:80 --json
 openkb add https://example.com --site --depth 1 --max-pages 20
 openkb add --db-url sqlite:///tmp/app.db --table users
+openkb add upnote:// --to resources/upnote --watch-interval 60
+openkb add --connector s3 --option region=us-east-1 s3://bucket/prefix
 openkb list resources --json
 openkb serve --http --daemon --port 7777   # default: shared HTTP MCP daemon
 openkb daemon install               # install/load macOS launchd com.openkb.serve (KeepAlive)
@@ -64,7 +66,7 @@ The MCP server exposes both agent-facing tools and backward-compatible tools.
 | `openkb_search` | Question about docs, past decisions, preferences, error patterns | `query`, `collection` (documents/memory/all), `kind`, `tags`, `project`, `mode`, `top_k`, `expand` | `{"query":"login error","collection":"all","top_k":5}` |
 | `openkb_query` | Best-quality one-shot search (lex/vec/hyde expansion + RRF + rerank) | `query`, `collection`, `top_k`, `expand`, `query_weight` | `{"query":"how to deploy","expand":true,"top_k":5}` |
 | `openkb_get` | Read full content after search narrowed candidates | `target` (id, file path, `file://` URI, or memory label), `lines` `"A:B"`, `chunk` | `{"target":"~/Documents/guide.md","lines":"10:40"}` |
-| `openkb_add` | Ingest files, URLs, crawled sites, feeds, sqlite/postgres | `source`, `to`, `description`, `tags`, `watch_interval`, `site`, `depth`, `max_pages`, `delay_ms`, `same_prefix`, `sitemap`, `query`, `table`, `url_env`, `db_url` | `{"source":"https://example.com","site":true,"depth":2}` |
+| `openkb_add` | Ingest files, URLs, crawled sites, feeds, sqlite/postgres, UpNote, or connector plugins | `source`, `connector`, `params`, `to`, `description`, `tags`, `watch_interval`, `site`, `depth`, `max_pages`, `delay_ms`, `same_prefix`, `sitemap`, `query`, `table`, `url_env`, `db_url` | `{"source":"upnote://","connector":"upnote","to":"resources/upnote","watch_interval":60}` |
 | `openkb_list` | Discover available resources/docs/memory | `kind` (resources/docs/memory/all), `limit`, `project`, `tags` | `{"kind":"resources","limit":20}` |
 | `openkb_memory` | Session recall, durable memory, distill, handoff | `action` (remember/set/recall/get/list/distill/handoff/...), `label`, `content`, `tags`, `trigger` | `{"action":"recall","trigger":"session_start"}` |
 
@@ -83,6 +85,8 @@ openkb add notes.md --description "notes" --tags '["docs"]'
 openkb add --config sources.yaml
 openkb add https://example.com/feed.xml --max-pages 20
 openkb add --url-env OPENKB_DB_URL --table orders --query "SELECT id, total FROM orders"
+openkb add upnote:// --to resources/upnote --watch-interval 60
+openkb add --connector myplugin --option bucket=notes source://value --to resources/notes
 openkb list memory --project myproj --json
 openkb memory set --label Prediction_x --content "claim" --prediction "latency drops" --verify-by 2026-01-02
 openkb memory update --label Prediction_x --outcome confirmed
@@ -104,7 +108,7 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 
 ### Skills, hooks, and client installers
 
-- `skills/openkb/SKILL.md` — agent skill (triggers, workflow, tool table, CLI examples, memory rules); `references/mcp-setup.md` — per-client MCP setup.
+- `integrations/<agent>/skills/openkb/SKILL.md` — agent skill per client (Claude, Codex, Gemini, OpenCode; embedded by `openkb install` — keep copies in sync); `integrations/{claude,opencode}/skills/openkb/mcp-setup.md` — per-client MCP setup.
 - `integrations/claude/` — Claude Code plugin (`.claude-plugin/plugin.json`, HTTP `.mcp.json`, skill, `/openkb-*` commands, and the `openkb hook` entrypoint for SessionStart, UserPromptSubmit, SubagentStart, PostCompact, and SessionEnd).
 - `integrations/codex/`, `integrations/gemini/` (incl. Gemini extension), `integrations/opencode/` (incl. the `plugins/openkb.js` plugin with the same recall and session snapshots as the Claude hooks).
 - `openkb install --agent all [--dry-run]` merges HTTP remote MCP configs with backups, updates skills/hooks, and installs the launchd daemon (plist at `~/Library/LaunchAgents/com.openkb.serve.plist`). `openkb daemon install|status|restart|uninstall` manages it directly.
@@ -117,11 +121,19 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 - **File conversion**: markdown/text/code as-is; HTML → title/meta/canonical + body markdown (script/style/nav/footer removed); JSON → markdown tables/readable key lines; CSV → markdown tables.
 - **Crawling**: `--site`, `--depth`, `--max-pages`, `--delay-ms` (default 1000ms sequential), `--same-prefix`, `--sitemap` (default true), explicit User-Agent, `robots.txt` Disallow/Allow respected, HTML text extraction with canonical/URL metadata, conditional fetch (`ETag`/`If-None-Match`, `Last-Modified`/`If-Modified-Since`) skipping unchanged pages, 404/410 removal, `watch_interval` re-crawl via `refresh`.
 - **Databases (read-only)**: `sqlite:///path.db` and `postgres://user:pass@host:5432/db`. `--table`, `--query` (SELECT/WITH only; write keywords rejected), `--db-url`, `--url-env NAME` for credentials from env. Large tables are chunked into markdown tables with column headers. Passwords are redacted from stored metadata, errors, and output. `mysql://` is not supported in this build and returns a clear error.
+- **Connectors**: ingestion is routed through `src/connectors` (`Connector` trait + registry). Built-ins cover local files/dirs, HTTP/URLs/sites/feeds/sitemap, git, sqlite/postgres, and UpNote. New sources can be added as external CLI plugins without rebuilding openkb. An example `file://` plugin lives at `plugins/openkb-connector-file` (`OPENKB_CONNECTOR_DIR=$PWD/plugins openkb add file:///path/to/notes --to resources/notes --watch-interval 60`); see `plugins/README.md`.
+- **UpNote**: `openkb add upnote:// --to resources/upnote --watch-interval 60` (or `upnote://<space>`, or an explicit backup/Markdown path). Resolves the newest macOS account under the UpNote backup container, defaults to `General Space`, excludes `trash` and `.DS_Store`, and stores `kind=upnote`. Override the backup root with `OPENKB_UPNOTE_BACKUP_DIR`.
+- **Options**: `--connector <id>` selects a built-in or plugin; repeatable `--option key=value` (JSON values parsed when valid) passes connector-specific params. In `sources.yaml` use `connector: <id>` (alias `type:`) and `params: { key: value }`; MCP/REST use `connector` and `params` JSON fields.
+- **External plugins**: an executable named `openkb-connector-<id>` in `$OPENKB_CONNECTOR_DIR`, `~/.config/openkb/connectors/`, or `PATH` (or an explicit executable path passed as `connector`). It reads one JSON request from stdin (`protocol`, `action: "sync"`, `connector`, `source`, `target`, `options`, `params`, `previous` state) and writes NDJSON events to stdout:
+  - `{"type":"file","path":"notes/a.md","content":"..."}` or `content_base64`
+  - `{"type":"delete","path":"notes/old.md"}`
+  - `{"type":"meta","kind":"...","canonical":...,"etag":...,"last_modified":...,"content_hash":...,"state":{...}}`
+  Paths are relative to the resource target and cannot escape it. Non-zero exit fails the ingest with stderr in the error. Emitted `state`, `etag`, `last_modified`, and `content_hash` are persisted and passed back as `previous` on `watch_interval` refreshes.
 - **Indexing**: ingest/refresh syncs VFS resource documents into the FTS5/BM25/embedding index (`sync_vfs_index`), and server boot indexes VFS resources alongside `SEARCH_ROOT`.
 
 ## Architecture (Clean Architecture)
 
-`cli` → `server` (MCP stdio/HTTP, REST) → handlers/use-cases → domain modules (`memory_blocks`, `resources`, `vfs`, `skills`, `peers`, `semantic`, `hybrid`, `reranker`, `query_expansion`, `chunker`, `context_tree`, `memory_search`) → infrastructure (`rusqlite`, `reqwest`, `postgres`). Dependencies point inward only.
+`cli` → `server` (MCP stdio/HTTP, REST) → handlers/use-cases → domain modules (`memory_blocks`, `resources`, `connectors`, `vfs`, `skills`, `peers`, `semantic`, `hybrid`, `reranker`, `query_expansion`, `chunker`, `context_tree`, `memory_search`) → infrastructure (`rusqlite`, `reqwest`, `postgres`). Dependencies point inward only.
 
 ## Compared to OpenViking and QMD
 
@@ -130,7 +142,7 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 | Hybrid retrieval | BM25 + FTS5 + vector + RRF + reranker + rank-aware blending | vector + keyword | BM25/vector + reranker + typed expansion |
 | Query expansion | lex/vec/hyde variants with weighted RRF (opt-in) | limited | yes |
 | Memory blocks | 2,383+ blocks, recall/distill/handoff, decay/consolidation | yes | session indexing |
-| VFS/resources | local files/dirs, URLs, website crawler (robots/sitemap/ETag), sqlite/postgres | yes | local docs |
+| VFS/resources | local files/dirs, URLs, website crawler (robots/sitemap/ETag), sqlite/postgres, UpNote, connector plugins | yes | local docs |
 | Skills/peers | VFS-backed SKILL.md + peer registry | yes | skills docs |
 | Transports | stdio MCP + HTTP MCP + REST + CLI | MCP via plugin proxy | stdio MCP + HTTP daemon |
 | Zero-config models | local omlx auto-discovery + graceful BM25 fallback | server deployment | local models |
