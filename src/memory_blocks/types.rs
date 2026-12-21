@@ -121,6 +121,10 @@ pub struct ConsolidationResult {
     pub dedup_archived_count: usize,
     pub merge_count: usize,
     pub purged_count: usize,
+    /// New `possible_duplicate` review edges from alias-name matching.
+    pub review_flagged: usize,
+    /// New `mentions` edges from recent blocks that name other blocks.
+    pub links_added: usize,
 }
 
 /// A recall pack: sections of memory blocks for a given trigger.

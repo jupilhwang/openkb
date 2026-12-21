@@ -27,3 +27,17 @@ fallback_models = [
   "qmd-query-expansion-1.7B-mlx-4-6",
   "qmd-query-expansion-qwen3.5-2B-mlx-4bit",
 ]
+
+# Write-time dedup for new memory blocks (similarity is embedding cosine, or
+# character similarity when the embedding server is down).
+[memory.dedup]
+# At or above: fold the new block into the existing one.
+merge_threshold = 0.95
+# At or above (below merge): keep both and queue a possible_duplicate for review.
+review_threshold = 0.75
+# Budget for the embedding calls of one write. Past it, remaining candidates
+# fall back to character similarity so a slow server cannot stall `set`.
+embed_timeout_secs = 5
+# After an embedding failure or timeout, skip the server for this long and use
+# character similarity, so a hung server costs one budget, not one per write.
+embed_backoff_secs = 30

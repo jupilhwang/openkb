@@ -27,12 +27,16 @@ use crate::types::{
 
 // Submodules
 mod consolidation;
+mod dedup;
+mod embedding_cache;
+mod graph;
 mod helpers;
 mod recall;
 mod retention;
 mod schema;
 mod stats;
 mod store;
+pub mod trace;
 pub mod types;
 
 // Re-export public types
@@ -42,6 +46,9 @@ pub use types::{
 };
 
 pub use consolidation::AutoPromoteResult;
+pub use dedup::{canonical_key, lexical_score, lexical_scores, DedupConfig, DedupThresholds, WriteOutcome};
+pub use graph::{REL_NOT_DUPLICATE, REL_POSSIBLE_DUPLICATE, REL_SUPERSEDED_BY};
+pub use trace::ReasoningTrace;
 
 // Re-export helpers for testing
 #[cfg(test)]
@@ -108,6 +115,8 @@ impl MemoryBlockStore {
     fn init_tables(&self) -> Result<()> {
         self.conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         self.conn.execute_batch(schema::SCHEMA)?;
+        graph::init(&self.conn)?;
+        self.conn.execute_batch(embedding_cache::CACHE_SCHEMA)?;
         // Phase 2: co-locate the event_log schema in the same DB file. The
         // event log has its own `EventStore` but shares storage with memory
         // blocks, so initializing both here keeps a single DB file coherent.

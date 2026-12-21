@@ -74,21 +74,7 @@ impl MemoryBlockStore {
 
                     // Populate backlink count for each wiki page
                     for page in &mut wiki_pages {
-                        // Escape LIKE wildcards and SQL special chars for safe parameterized query.
-                        // Backslash must be escaped first to avoid interfering with other escapes.
-                        let escaped = page
-                            .label
-                            .replace("\\", "\\\\")   // Escape backslash
-                            .replace("%", "\\%")     // Escape LIKE wildcard %
-                            .replace("_", "\\_")     // Escape LIKE wildcard _
-                            .replace("'", "''");     // Escape single quote for SQL
-                        let count: usize = self.conn.query_row(
-                            "SELECT COUNT(*) FROM memory_blocks \
-                             WHERE related_to IS NOT NULL \
-                             AND related_to LIKE '%\"label\":\"' || ?1 || '\"%' ESCAPE '\\'",
-                            params![escaped],
-                            |row| row.get(0),
-                        ).unwrap_or(0);
+                        let count = self.backlink_count(&page.label).unwrap_or(0);
                         page.backlink_count = count;
                     }
 
@@ -96,6 +82,10 @@ impl MemoryBlockStore {
                 }
             }
             "before_task" => {
+                result.insert(
+                    "reasoning_traces".to_string(),
+                    self.recent_traces(&base_filters)?,
+                );
                 result.insert(
                     "error_patterns".to_string(),
                     self.list_blocks(&ListFilters {
@@ -154,6 +144,10 @@ impl MemoryBlockStore {
             }
             "on_failure" => {
                 result.insert(
+                    "reasoning_traces".to_string(),
+                    self.recent_traces(&base_filters)?,
+                );
+                result.insert(
                     "error_patterns".to_string(),
                     self.list_blocks(&ListFilters {
                         memory_type: Some("error-pattern".to_string()),
@@ -183,6 +177,18 @@ impl MemoryBlockStore {
         }
 
         Ok(result)
+    }
+
+    /// Reasoning traces, newest first. Failures are kept: they are the point.
+    fn recent_traces(&self, base: &ListFilters) -> Result<Vec<super::types::MemoryBlock>> {
+        let mut blocks = self.list_blocks(&ListFilters {
+            memory_type: Some(super::trace::TRACE_TYPE.to_string()),
+            limit: None,
+            ..clone_base_filters(base)
+        })?;
+        blocks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        blocks.truncate(base.limit.unwrap_or(RECALL_PER_SECTION_LIMIT));
+        Ok(blocks)
     }
 
     /// Session snapshots, newest first. `list_blocks` orders by label, which

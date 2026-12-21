@@ -88,7 +88,7 @@ pub struct SearchParams {
 pub struct MemoryParams {
     /// Action to perform.
     #[schemars(
-        description = "Action: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote, auto-promote"
+        description = "Action: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote, auto-promote, supersede, review, dismiss"
     )]
     pub action: String,
     /// Block label.

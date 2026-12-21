@@ -74,54 +74,23 @@ impl MemoryBlockStore {
     /// Get 1-hop related blocks: forward refs + reverse refs.
     pub fn get_related(&self, label: &str) -> Result<Vec<RelatedBlock>> {
         validate_label(label)?;
-        let block = self
-            .get_block(label)?
-            .ok_or_else(|| OpenkbError::NotFound(label.to_string()))?;
-
-        let mut results: Vec<RelatedBlock> = Vec::new();
-
-        // Forward edges
-        for rel in &block.related_to {
-            if let (Some(rel_label), Some(relation)) = (
-                rel.get("label").and_then(|v| v.as_str()),
-                rel.get("relation").and_then(|v| v.as_str()),
-            ) {
-                results.push(RelatedBlock {
-                    label: rel_label.to_string(),
-                    relation: relation.to_string(),
-                    direction: "outgoing".to_string(),
-                });
-            }
+        if self.get_block(label)?.is_none() {
+            return Err(OpenkbError::NotFound(label.to_string()));
         }
-
-        // Reverse edges
+        // Both directions come from memory_links, which covers related_to JSON
+        // and system edges (supersede, mentions, possible_duplicate).
         let mut stmt = self.conn.prepare(
-            "SELECT label, related_to FROM memory_blocks \
-             WHERE related_to IS NOT NULL AND label != ?1",
+            "SELECT dst, relation, 'outgoing' FROM memory_links WHERE src = ?1 AND dst != ?1 \
+             UNION \
+             SELECT src, relation, 'incoming' FROM memory_links WHERE dst = ?1 AND src != ?1",
         )?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map(params![label], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        for (other_label, related_json) in &rows {
-            if let Ok(rels) = serde_json::from_str::<Vec<serde_json::Value>>(related_json) {
-                for rel in &rels {
-                    if rel.get("label").and_then(|v| v.as_str()) == Some(label) {
-                        if let Some(relation) = rel.get("relation").and_then(|v| v.as_str()) {
-                            results.push(RelatedBlock {
-                                label: other_label.clone(),
-                                relation: relation.to_string(),
-                                direction: "incoming".to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(results)
+        let rows = stmt.query_map(params![label], |r| {
+            Ok(RelatedBlock {
+                label: r.get(0)?,
+                relation: r.get(1)?,
+                direction: r.get(2)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 }

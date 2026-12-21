@@ -59,6 +59,10 @@ impl MemoryBlockStore {
             block.memory_type.clone()
         };
 
+        if memory_type == super::trace::TRACE_TYPE {
+            super::trace::ReasoningTrace::parse(&block.content)?;
+        }
+
         // Resolve durability
         let durability = if block.durability.is_empty() {
             if memory_type == "analysis" {
@@ -172,6 +176,7 @@ impl MemoryBlockStore {
         }
         self.conn
             .execute("DELETE FROM memory_blocks WHERE label = ?1", params![label])?;
+        self.forget_label(label)?;
         Ok(())
     }
 

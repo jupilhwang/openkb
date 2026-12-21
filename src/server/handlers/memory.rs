@@ -2,10 +2,16 @@
 //!
 //! Implements the `memory` tool functionality.
 
+use std::collections::HashMap;
+
 use chrono::DateTime;
 
 use crate::ctx_resume::{self, ResumeRequest};
-use crate::memory_blocks::{BlockUpdates, ListFilters, MemoryBlock};
+use crate::memory_blocks::trace::{ReasoningTrace, TRACE_TYPE};
+use crate::memory_blocks::{
+    lexical_scores, BlockUpdates, ListFilters, MemoryBlock,
+    WriteOutcome, REL_SUPERSEDED_BY,
+};
 use crate::types::{CONSOLIDATION_DECAY_THRESHOLD, CONSOLIDATION_SIMILARITY_THRESHOLD};
 
 use super::super::format::{format_memory_block, format_related_to, preview, status};
@@ -34,13 +40,17 @@ impl McpServer {
             "promote" => self.memory_promote(params).await,
             "auto-promote" => self.memory_auto_promote(params).await,
             "log" => self.memory_log().await,
+            "supersede" => self.memory_supersede(params).await,
+            "review" => self.memory_review().await,
+            "dismiss" => self.memory_dismiss(params).await,
             other => status(
                 "❌",
                 "Error",
                 &format!(
                     "invalid action: '{other}'. Use 'get', 'set', 'delete', 'list', \
                      'search', 'update', 'replace', 'consolidate', 'stats', 'related', \
-                     'unarchive', 'recall', 'handoff', 'distill', 'promote', or 'auto-promote'"
+                     'unarchive', 'recall', 'handoff', 'distill', 'promote', 'auto-promote', \
+                     'supersede', 'review', or 'dismiss'"
                 ),
             ),
         }
@@ -64,6 +74,16 @@ impl McpServer {
                          Use `memory(action='unarchive', label='{}')` to restore it.",
                         block.label
                     ));
+                }
+                let replaced_by: Vec<String> = store
+                    .get_related(label)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| r.direction == "outgoing" && r.relation == REL_SUPERSEDED_BY)
+                    .map(|r| r.label)
+                    .collect();
+                if !replaced_by.is_empty() {
+                    lines.push(format!("↪ **Superseded by**: {}", replaced_by.join(", ")));
                 }
                 if !block.description.is_empty() {
                     lines.push(format!("**Description**: {}", block.description));
@@ -144,9 +164,19 @@ impl McpServer {
             block.limit = limit as i32;
         }
 
+        // Resolution + dedup happen here, on write, so duplicates are never created.
+        let outcome = self.write_block(&block).await;
         let store = self.state.memory_store.lock().await;
-        match store.set_block(&block) {
-            Ok(()) => {
+        match outcome {
+            Ok(WriteOutcome::Merged { into, score }) => status(
+                "🔀",
+                "Merged",
+                &format!(
+                    "'{label}' was a duplicate of '{into}' (similarity {score:.2}); \
+                     its new lines were folded into '{into}' and no new block was created"
+                ),
+            ),
+            Ok(outcome) => {
                 let saved = store.get_block(&label).ok().flatten();
                 let proj_info = match &params.project {
                     Some(p) if !p.is_empty() => format!(", project={p}"),
@@ -154,13 +184,258 @@ impl McpServer {
                 };
                 let content_len = saved.as_ref().map(|b| b.content.len()).unwrap_or(0);
                 let limit_val = saved.as_ref().map(|b| b.limit).unwrap_or(block.limit);
-                status(
+                let mut msg = status(
                     "✅",
                     "Saved",
                     &format!(
                         "memory block '{label}' ({content_len}/{limit_val} chars, scope={scope}{proj_info})"
                     ),
-                )
+                );
+                if let WriteOutcome::Review { with, score } = outcome {
+                    msg.push_str(&format!(
+                        "\n⚠️ possible duplicate of '{with}' (similarity {score:.2}); \
+                         queued for review (memory action 'review')"
+                    ));
+                }
+                msg
+            }
+            Err(e) => status("❌", "Error", &e.to_string()),
+        }
+    }
+
+    /// Every write path goes through here: resolve and dedup against existing
+    /// blocks, then store.
+    ///
+    /// Writes with nothing to compare against finish under one store lock and
+    /// never queue. The rest run one at a time under `dedup_lock`, re-reading
+    /// candidates after the wait. The store lock is not held while embedding.
+    pub(crate) async fn write_block(
+        &self,
+        block: &MemoryBlock,
+    ) -> crate::error::Result<WriteOutcome> {
+        let th = self.state.dedup.thresholds;
+        {
+            let store = self.state.memory_store.lock().await;
+            if store.dedup_candidates(block)?.is_empty() {
+                return store.write_deduped_fresh(block, &HashMap::new(), th);
+            }
+        }
+        let _serialized = self.state.dedup_lock.lock().await;
+        let candidates = {
+            let store = self.state.memory_store.lock().await;
+            store.dedup_candidates(block)?
+        };
+        let (scores, block_vec) = if candidates.is_empty() {
+            (HashMap::new(), None)
+        } else {
+            self.dedup_scores(block, candidates).await
+        };
+        let store = self.state.memory_store.lock().await;
+        let outcome = store.write_deduped_fresh(block, &scores, th)?;
+        // Keep the new block's vector, so the next write does not re-embed it.
+        // Cache the stored content: long blocks are truncated to their limit.
+        if let (Some(v), true) = (
+            block_vec,
+            matches!(outcome, WriteOutcome::Created | WriteOutcome::Review { .. }),
+        ) {
+            if let Ok(Some(saved)) = store.get_block(&block.label) {
+                let _ = store.cache_embeddings(
+                    &self.state.config.embedding_model,
+                    &[(saved.label.clone(), saved.content.clone(), v)],
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Character similarity off the async workers: it is O(n·m) per candidate.
+    async fn lexical_off_thread(
+        block: &MemoryBlock,
+        candidates: Vec<MemoryBlock>,
+        floor: f64,
+    ) -> HashMap<String, f64> {
+        let block = block.clone();
+        tokio::task::spawn_blocking(move || lexical_scores(&block, &candidates, floor))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Similarity of `block` to each candidate, and the new block's own vector
+    /// when it could be embedded.
+    ///
+    /// Candidate embeddings come from the persistent cache; only misses are
+    /// embedded, within the `embed_timeout_secs` budget (fresh ones are cached as
+    /// they arrive). A failure or timeout switches the embedding server off for
+    /// `embed_backoff_secs`.
+    ///
+    /// One scale per write: cosine only when the new block and every candidate
+    /// have vectors. Otherwise every candidate is scored by characters, so a write
+    /// never compares a cosine score with a character score.
+    async fn dedup_scores(
+        &self,
+        block: &MemoryBlock,
+        candidates: Vec<MemoryBlock>,
+    ) -> (HashMap<String, f64>, Option<Vec<f32>>) {
+        let cfg = &self.state.config;
+        let dedup = self.state.dedup;
+        let floor = dedup.thresholds.review;
+
+        let backing_off = self
+            .state
+            .embed_backoff_until
+            .lock()
+            .map(|t| t.is_some_and(|until| until > std::time::Instant::now()))
+            .unwrap_or(false);
+        if backing_off {
+            return (Self::lexical_off_thread(block, candidates, floor).await, None);
+        }
+
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(dedup.embed_timeout_secs);
+        let mut vectors = {
+            let store = self.state.memory_store.lock().await;
+            store.cached_embeddings(&cfg.embedding_model, &candidates)
+        };
+
+        // The new block goes first so one early failure sends everything lexical.
+        let mut queue: Vec<(Option<&MemoryBlock>, &str)> = vec![(None, block.content.as_str())];
+        queue.extend(
+            candidates
+                .iter()
+                .filter(|c| !vectors.contains_key(&c.label))
+                .map(|c| (Some(c), c.content.as_str())),
+        );
+
+        let client = crate::semantic::OllamaEmbeddingClient::new(
+            &cfg.embedding_base_url,
+            &cfg.embedding_model,
+        )
+        .with_api_key(crate::config::resolve_api_key(&cfg.embedding_base_url));
+        let semantic = crate::semantic::SemanticSearch::new(
+            client,
+            crate::vector_store::VectorStore::new(&cfg.embedding_model),
+        );
+
+        let mut block_vec: Option<Vec<f32>> = None;
+        let mut fresh: Vec<(String, String, Vec<f32>)> = Vec::new();
+        let mut failed = false;
+        for chunk in queue.chunks(crate::types::SEMANTIC_BATCH_SIZE) {
+            let texts = chunk.iter().map(|(_, t)| t.to_string()).collect();
+            let embedded = tokio::time::timeout_at(deadline, semantic.embed_batch(texts)).await;
+            let embs = match embedded {
+                Ok(Ok(embs)) if embs.len() == chunk.len() => embs,
+                _ => {
+                    failed = true;
+                    break;
+                }
+            };
+            for ((owner, _), v) in chunk.iter().zip(embs) {
+                if v.is_empty() {
+                    continue;
+                }
+                match owner {
+                    None => block_vec = Some(v),
+                    Some(c) => {
+                        fresh.push((c.label.clone(), c.content.clone(), v.clone()));
+                        vectors.insert(c.label.clone(), v);
+                    }
+                }
+            }
+        }
+        if failed {
+            if let Ok(mut until) = self.state.embed_backoff_until.lock() {
+                *until = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(dedup.embed_backoff_secs),
+                );
+            }
+        }
+        if !fresh.is_empty() {
+            let store = self.state.memory_store.lock().await;
+            let _ = store.cache_embeddings(&cfg.embedding_model, &fresh);
+        }
+
+        let all_vectors = candidates.iter().all(|c| vectors.contains_key(&c.label));
+        match (block_vec, all_vectors) {
+            (Some(bv), true) => {
+                let scores = candidates
+                    .iter()
+                    .filter_map(|c| {
+                        vectors
+                            .get(&c.label)
+                            .map(|v| (c.label.clone(), crate::vector_store::cosine_similarity(&bv, v)))
+                    })
+                    .collect();
+                (scores, Some(bv))
+            }
+            (bv, _) => (Self::lexical_off_thread(block, candidates, floor).await, bv),
+        }
+    }
+
+    /// `supersede`: label = block being replaced, related_to[0].label = its replacement.
+    async fn memory_supersede(&self, params: MemoryParams) -> String {
+        let old = params.label.clone().unwrap_or_default();
+        let new = params
+            .related_to
+            .as_ref()
+            .and_then(|r| r.first())
+            .and_then(|v| v.get("label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if old.is_empty() || new.is_empty() {
+            return status(
+                "❌",
+                "Error",
+                "supersede needs label (the old block) and related_to=[{\"label\": new block}]",
+            );
+        }
+        let store = self.state.memory_store.lock().await;
+        match store.supersede(&old, &new) {
+            Ok(()) => status("✅", "Superseded", &format!("'{old}' archived, replaced by '{new}'")),
+            Err(e) => status("❌", "Error", &e.to_string()),
+        }
+    }
+
+    /// `dismiss`: label and related_to[0].label are a queued pair that is not a duplicate.
+    async fn memory_dismiss(&self, params: MemoryParams) -> String {
+        let a = params.label.clone().unwrap_or_default();
+        let b = params
+            .related_to
+            .as_ref()
+            .and_then(|r| r.first())
+            .and_then(|v| v.get("label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if a.is_empty() || b.is_empty() {
+            return status(
+                "❌",
+                "Error",
+                "dismiss needs label and related_to=[{\"label\": the other block}]",
+            );
+        }
+        let store = self.state.memory_store.lock().await;
+        match store.dismiss_duplicate(&a, &b) {
+            Ok(()) => status("✅", "Dismissed", &format!("'{a}' and '{b}' will not be flagged again")),
+            Err(e) => status("❌", "Error", &e.to_string()),
+        }
+    }
+
+    /// `review`: list possible duplicates awaiting a decision.
+    async fn memory_review(&self) -> String {
+        let store = self.state.memory_store.lock().await;
+        match store.review_queue() {
+            Ok(q) if q.is_empty() => status("✅", "Review queue", "empty"),
+            Ok(q) => {
+                let mut lines = vec![status("⚠️", "Review queue", &format!("{} pairs", q.len()))];
+                lines.extend(q.iter().map(|(a, b)| format!("- '{a}' ≈ '{b}'")));
+                lines.push(
+                    "Resolve with: delete one, 'supersede' (label=old, related_to=[{label:new}]), \
+                     or 'dismiss' (same arguments) if they are not duplicates."
+                        .to_string(),
+                );
+                lines.join("\n")
             }
             Err(e) => status("❌", "Error", &e.to_string()),
         }
@@ -403,6 +678,7 @@ impl McpServer {
                     format!("**Dedup archived**: {} blocks", result.dedup_archived_count),
                     format!("**Merged**: {} blocks", result.merge_count),
                     format!("**Purged**: {} blocks", result.purged_count),
+                    format!("**Flagged for review**: {} pairs", result.review_flagged),
                     format!("**Decay threshold**: {}", result.decay_threshold)];
                 lines.join("\n")
             }
@@ -561,11 +837,16 @@ impl McpServer {
                         has_blocks = true;
                         lines.push(format!("\n## {section} ({})", blocks.len()));
                         for b in blocks.iter().take(5) {
+                            // Traces lead with [ok]/[FAILED]; raw JSON would cut off the outcome.
+                            let shown = match (b.memory_type == TRACE_TYPE, ReasoningTrace::parse(&b.content)) {
+                                (true, Ok(t)) => preview(&t.summary(), 160),
+                                _ => preview(&b.content, 100),
+                            };
                             lines.push(format!(
                                 "- **{}** (imp={:.2}): {}",
                                 b.label,
                                 b.importance,
-                                preview(&b.content, 100)
+                                shown
                             ));
                         }
                     }
@@ -690,9 +971,15 @@ impl McpServer {
             ..Default::default()
         };
 
+        let outcome = self.write_block(&block).await;
         let store = self.state.memory_store.lock().await;
-        match store.set_block(&block) {
-            Ok(()) => {
+        match outcome {
+            Ok(WriteOutcome::Merged { into, score }) => status(
+                "🔀",
+                "Merged",
+                &format!("'{label}' duplicates '{into}' (similarity {score:.2}); folded in, no new block"),
+            ),
+            Ok(_) => {
                 let saved = store.get_block(&label).ok().flatten();
                 let dur = saved
                     .as_ref()

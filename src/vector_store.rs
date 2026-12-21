@@ -46,7 +46,7 @@ pub fn deserialize_embedding(blob: &[u8]) -> Vec<f32> {
 }
 
 /// Content hash for cache validity checking.
-fn content_hash(content: &str) -> String {
+pub(crate) fn content_hash(content: &str) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(content.as_bytes());
     format!("{:x}", hash)[..16].to_string()

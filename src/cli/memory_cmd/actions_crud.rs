@@ -104,14 +104,25 @@ pub fn handle_set(
         block.outcome = Some(v.to_string());
     }
 
-    store.set_block(&block)?;
-
-    let msg = format!(
-        "Saved: memory block '{}' ({}/{} chars)",
-        label,
-        content.len(),
-        block.limit
-    );
+    let msg = match store.write_with_lexical_dedup(&block, crate::memory_blocks::DedupConfig::load().thresholds)? {
+        crate::memory_blocks::WriteOutcome::Merged { into, score } => format!(
+            "Merged: '{label}' duplicates '{into}' (similarity {score:.2}); folded in, no new block"
+        ),
+        outcome => {
+            let mut msg = format!(
+                "Saved: memory block '{}' ({}/{} chars)",
+                label,
+                content.len(),
+                block.limit
+            );
+            if let crate::memory_blocks::WriteOutcome::Review { with, score } = outcome {
+                msg.push_str(&format!(
+                    "\nPossible duplicate of '{with}' (similarity {score:.2}); queued for review"
+                ));
+            }
+            msg
+        }
+    };
     if json_output {
         formatter::print_json(&json!({"status": "ok", "result": msg}));
     } else {
@@ -474,5 +485,18 @@ mod tests {
         let block = store.get_block("updatable").unwrap().unwrap();
         assert!(block.content.contains("original"));
         assert!(block.content.contains("appended"));
+    }
+
+    #[test]
+    fn set_folds_a_duplicate_instead_of_creating_it() {
+        let store = test_store();
+        let set = |label: &str| {
+            handle_set(&store, label, "the same note text", None, None, None, None, None, None, None, None, None, None, true)
+                .unwrap()
+        };
+        set("note_alpha_one");
+        set("note_alpha_two");
+        assert!(store.get_block("note_alpha_one").unwrap().is_some());
+        assert!(store.get_block("note_alpha_two").unwrap().is_none());
     }
 }

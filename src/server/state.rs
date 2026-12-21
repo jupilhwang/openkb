@@ -12,7 +12,7 @@ use crate::bm25::BM25Search;
 use crate::config::Config;
 use crate::ctx_fetch::HandleStore;
 use crate::event_log::EventStore;
-use crate::memory_blocks::MemoryBlockStore;
+use crate::memory_blocks::{DedupConfig, MemoryBlockStore};
 use crate::types::Document;
 
 /// Shared application state for the MCP server.
@@ -35,6 +35,14 @@ pub struct AppState {
     pub handle_store: Option<Arc<dyn HandleStore>>,
     /// Document index DB (FTS5 + vector cache) for hybrid search.
     pub doc_db: Option<Arc<Mutex<rusqlite::Connection>>>,
+    /// Serializes write-time dedup (candidate read → score → write), so two
+    /// concurrent writes of near-identical blocks cannot both come out as new.
+    /// The store lock is not held while this one is, because embedding is slow.
+    pub dedup_lock: Mutex<()>,
+    /// Validated `[memory.dedup]` settings, read once at startup.
+    pub dedup: DedupConfig,
+    /// Until when dedup skips the embedding server (set after a failure or timeout).
+    pub embed_backoff_until: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl AppState {
@@ -58,6 +66,9 @@ impl AppState {
             event_store: None,
             handle_store: None,
             doc_db: None,
+            dedup_lock: Mutex::new(()),
+            dedup: DedupConfig::load(),
+            embed_backoff_until: std::sync::Mutex::new(None),
         }
     }
 
@@ -92,6 +103,9 @@ impl AppState {
             event_store: Some(Mutex::new(event_store)),
             handle_store: Some(handle_store),
             doc_db: None,
+            dedup_lock: Mutex::new(()),
+            dedup: DedupConfig::load(),
+            embed_backoff_until: std::sync::Mutex::new(None),
         }
     }
 }

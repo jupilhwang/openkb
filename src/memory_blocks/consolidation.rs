@@ -1,7 +1,7 @@
 //! Consolidation operations for memory blocks.
 //!
 //! Contains methods for:
-//! - Full consolidation (decay archival → dedup → capacity → purge)
+//! - Full consolidation (decay archival → dedup → capacity → purge → alias review flags)
 //! - Similarity-based deduplication
 //! - Content merging
 //! - Expired block purging
@@ -20,7 +20,7 @@ use super::MemoryBlockStore;
 
 impl MemoryBlockStore {
     /// Run full consolidation: decay archival → dedup → capacity → purge.
-    pub fn consolidate(
+    fn consolidate_phases(
         &self,
         decay_threshold: f64,
         similarity_threshold: f64,
@@ -57,7 +57,14 @@ impl MemoryBlockStore {
         // Phase 4: Purge expired archived blocks
         let purged_count = self.purge_expired()?;
 
+        // Phase 5: link recent blocks that name other blocks
+        let links_added = self.link_mentions()?;
+        // Phase 6: flag alias-named duplicates for review (never auto-archives)
+        let review_flagged = self.flag_alias_duplicates()?;
+
         Ok(ConsolidationResult {
+            review_flagged,
+            links_added,
             archived_count: archived_count + dedup_archived,
             total_evaluated,
             decay_threshold,
@@ -65,6 +72,30 @@ impl MemoryBlockStore {
             merge_count,
             purged_count,
         })
+    }
+
+    /// Full consolidation in one transaction: a failure part-way leaves nothing
+    /// half-archived.
+    pub fn consolidate(
+        &self,
+        decay_threshold: f64,
+        similarity_threshold: f64,
+        merge_content: bool,
+    ) -> Result<ConsolidationResult> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match self.consolidate_phases(decay_threshold, similarity_threshold, merge_content) {
+            Ok(r) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(r),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(e.into())
+                }
+            },
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// Dedup active blocks by similarity within label-prefix groups.
@@ -82,6 +113,11 @@ impl MemoryBlockStore {
         // Group by label prefix
         let mut groups: HashMap<String, Vec<(f64, MemoryBlock)>> = HashMap::new();
         for block in active {
+            // Traces are outcomes: merging a failure into a success would drop
+            // one of them and leave non-JSON content that fails to parse.
+            if block.memory_type == super::trace::TRACE_TYPE {
+                continue;
+            }
             if let Some(prefix) = extract_label_prefix(&block.label) {
                 let score = self.retention_score(&block);
                 groups.entry(prefix).or_default().push((score, block));
@@ -159,6 +195,12 @@ impl MemoryBlockStore {
         };
 
         let mut related = survivor.related_to.clone();
+        // Keep the duplicate's own links, not just the content.
+        for link in &duplicate.related_to {
+            if !related.contains(link) {
+                related.push(link.clone());
+            }
+        }
         related.push(serde_json::json!({
             "label": duplicate.label,
             "relation": "merged_from"
@@ -167,6 +209,14 @@ impl MemoryBlockStore {
         let mut updated = survivor;
         updated.content = merged_content;
         updated.related_to = related;
+        for tag in &duplicate.tags {
+            if !updated.tags.contains(tag) {
+                updated.tags.push(tag.clone());
+            }
+        }
+        if updated.description.is_empty() {
+            updated.description = duplicate.description.clone();
+        }
         self.set_block(&updated)
     }
 
@@ -191,6 +241,7 @@ impl MemoryBlockStore {
                 "DELETE FROM memory_blocks WHERE label = ?1",
                 params![block.label],
             )?;
+            self.forget_label(&block.label)?;
             purged += 1;
         }
 

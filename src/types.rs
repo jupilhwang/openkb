@@ -257,6 +257,7 @@ pub enum MemoryType {
     Analysis,
     Handoff,
     EventLog,
+    ReasoningTrace,
     General,
 }
 
@@ -270,6 +271,7 @@ impl MemoryType {
         MemoryType::Analysis,
         MemoryType::Handoff,
         MemoryType::EventLog,
+        MemoryType::ReasoningTrace,
         MemoryType::General,
     ];
 }
@@ -284,6 +286,7 @@ impl fmt::Display for MemoryType {
             MemoryType::Analysis => write!(f, "analysis"),
             MemoryType::Handoff => write!(f, "handoff"),
             MemoryType::EventLog => write!(f, "event-log"),
+            MemoryType::ReasoningTrace => write!(f, "reasoning-trace"),
             MemoryType::General => write!(f, "general"),
         }
     }
@@ -301,6 +304,7 @@ impl std::str::FromStr for MemoryType {
             "analysis" => Ok(MemoryType::Analysis),
             "handoff" => Ok(MemoryType::Handoff),
             "event-log" => Ok(MemoryType::EventLog),
+            "reasoning-trace" => Ok(MemoryType::ReasoningTrace),
             "general" => Ok(MemoryType::General),
             other => Err(format!("unknown memory type: {other}")),
         }

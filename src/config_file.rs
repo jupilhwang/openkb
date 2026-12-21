@@ -17,6 +17,20 @@ pub struct Settings {
     pub embedding: Embedding,
     pub rerank: Rerank,
     pub query_expansion: QueryExpansion,
+    pub memory: Memory,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Memory {
+    pub dedup: Dedup,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Dedup {
+    pub merge_threshold: f64,
+    pub review_threshold: f64,
+    pub embed_timeout_secs: u64,
+    pub embed_backoff_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +67,12 @@ impl Settings {
             }
         }
         defaults.try_into().expect("config/defaults.toml is invalid")
+    }
+
+    /// Embedded defaults only, ignoring the user file. Lets tests run isolated
+    /// from the machine's real configuration.
+    pub fn defaults() -> Self {
+        parse_defaults().try_into().expect("config/defaults.toml is invalid")
     }
 
     /// Query prefix for `model`: the first configured key found in its name.

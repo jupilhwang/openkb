@@ -92,7 +92,7 @@ impl McpServer {
 
     #[tool(
         name = "memory",
-        description = "Unified memory block operations: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote, auto-promote.\n\nNote: 'log' action has been removed — use 'set' with tags=['event-log'] instead.\n\nFor recall action: optionally pass k (top-K events, 1-100) and since (RFC3339 timestamp) to include event store data."
+        description = "Unified memory block operations: get, set, delete, list, search, update, replace, consolidate, stats, related, unarchive, recall, handoff, distill, promote, auto-promote, supersede (label=old, related_to=[{label:new}]), review (list possible duplicates), dismiss (label + related_to=[{label:other}]: not duplicates).\n\nNote: 'log' action has been removed — use 'set' with tags=['event-log'] instead.\n\nFor recall action: optionally pass k (top-K events, 1-100) and since (RFC3339 timestamp) to include event store data."
     )]
     async fn memory(&self, #[tool(aggr)] params: MemoryParams) -> String {
         self.handle_memory(params).await
@@ -214,10 +214,10 @@ mod tests {
             cache_dir: dir.to_path_buf(),
             vfs_root: dir.join("vfs"),
             embedding_model: "test-model".to_string(),
-            embedding_base_url: "http://localhost:11434/v1".to_string(),
-            rerank_base_url: "http://localhost:11434/v1".to_string(),
+            embedding_base_url: "http://127.0.0.1:1/v1".to_string(),
+            rerank_base_url: "http://127.0.0.1:1/v1".to_string(),
             rerank_model: "test-rerank".to_string(),
-            query_expansion_base_url: "http://localhost:11434/v1".to_string(),
+            query_expansion_base_url: "http://127.0.0.1:1/v1".to_string(),
             query_expansion_model: "test-expand".to_string(),
             query_expansion_enabled: false,
             use_reranker: true,
@@ -229,11 +229,278 @@ mod tests {
         }
     }
 
+    /// Minimal OpenAI-compatible embeddings endpoint. Texts containing "cat" or
+    /// "kitten" get [1,0], "EMPTY" gets no vector, everything else gets [0,1].
+    fn fake_embedding_server() -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(clone) = stream.try_clone() else { continue };
+                let mut reader = BufReader::new(clone);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let data: Vec<serde_json::Value> = req["input"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                let t = t.as_str().unwrap_or("");
+                                let emb: Vec<f32> = if t.contains("EMPTY") {
+                                    vec![]
+                                } else if t.contains("cat") || t.contains("kitten") {
+                                    vec![1.0, 0.0]
+                                } else {
+                                    vec![0.0, 1.0]
+                                };
+                                serde_json::json!({"index": i, "embedding": emb})
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let out = serde_json::json!({ "data": data }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn make_server_with_embeddings(dir: &Path, base_url: &str) -> McpServer {
+        let mut config = test_config(dir);
+        config.embedding_base_url = base_url.to_string();
+        let store = MemoryBlockStore::in_memory().expect("in-memory store");
+        let mut state = AppState::new(config, store);
+        state.dedup = crate::memory_blocks::DedupConfig::defaults();
+        McpServer::new(Arc::new(state))
+    }
+
     fn make_server(dir: &Path) -> McpServer {
         let config = test_config(dir);
         let store = MemoryBlockStore::in_memory().expect("in-memory store");
-        let state = Arc::new(AppState::new(config, store));
-        McpServer::new(state)
+        let mut state = AppState::new(config, store);
+        // Do not read the machine's ~/.config/openkb/config.toml in tests.
+        state.dedup = crate::memory_blocks::DedupConfig::defaults();
+        McpServer::new(Arc::new(state))
+    }
+
+    // -- Write-time dedup --
+
+    async fn mem(server: &McpServer, v: serde_json::Value) -> String {
+        server
+            .handle_memory(serde_json::from_value(v).expect("params"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn memory_set_merges_review_and_supersede() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server(dir.path());
+        let text = "The deploy script needs AWS_PROFILE set before running.";
+
+        let r = mem(&server, serde_json::json!({"action":"set","label":"deploy-notes","content":text})).await;
+        assert!(r.contains("Saved"), "{r}");
+
+        // Same content under an alias label: folded into the existing block.
+        let r = mem(&server, serde_json::json!({"action":"set","label":"Deploy_Notes","content":text})).await;
+        assert!(r.contains("Merged"), "{r}");
+        let r = mem(&server, serde_json::json!({"action":"get","label":"Deploy_Notes"})).await;
+        assert!(r.contains("not found"), "{r}");
+
+        // Unrelated content: plain save, review queue stays empty.
+        let r = mem(&server, serde_json::json!({"action":"set","label":"other","content":"completely different words about cats"})).await;
+        assert!(r.contains("Saved") && !r.contains("possible duplicate"), "{r}");
+        let r = mem(&server, serde_json::json!({"action":"review"})).await;
+        assert!(r.contains("empty"), "{r}");
+
+        let r = mem(&server, serde_json::json!({"action":"supersede","label":"other","related_to":[{"label":"deploy-notes"}]})).await;
+        assert!(r.contains("Superseded"), "{r}");
+        let r = mem(&server, serde_json::json!({"action":"supersede","label":"other"})).await;
+        assert!(r.contains("Error"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_near_identical_sets_do_not_both_create() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server(dir.path());
+        let text = "The deploy script needs AWS_PROFILE set before running.";
+        // With a candidate present, each write awaits the embedding call, which is
+        // where two unserialized writes would interleave and both come out "new".
+        let seed = mem(&server, serde_json::json!({"action":"set","label":"seed_block","content":"cats"})).await;
+        assert!(seed.contains("Saved"), "{seed}");
+        let (a, b) = tokio::join!(
+            mem(&server, serde_json::json!({"action":"set","label":"note_one","content":text})),
+            mem(&server, serde_json::json!({"action":"set","label":"note_two","content":text})),
+        );
+        let merged = [&a, &b].iter().filter(|r| r.contains("Merged")).count();
+        assert_eq!(merged, 1, "a={a} b={b}");
+        let mut stored = 0;
+        for label in ["note_one", "note_two"] {
+            let r = mem(&server, serde_json::json!({"action":"get","label":label})).await;
+            if !r.contains("not found") {
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, 1);
+    }
+
+    #[tokio::test]
+    async fn distill_dedups_get_shows_superseded_and_recall_shows_trace_outcome() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server(dir.path());
+        let text = "Root cause was a stale lockfile; delete it before retrying the build.";
+
+        let r = mem(&server, serde_json::json!({"action":"distill","label":"Analysis_lockfile_a","content":text})).await;
+        assert!(r.contains("Distilled"), "{r}");
+        let r = mem(&server, serde_json::json!({"action":"distill","label":"Analysis_lockfile_b","content":text})).await;
+        assert!(r.contains("Merged"), "{r}");
+
+        mem(&server, serde_json::json!({"action":"set","label":"old_decision","content":"use plan A"})).await;
+        mem(&server, serde_json::json!({"action":"set","label":"new_decision","content":"switch to plan B entirely"})).await;
+        mem(&server, serde_json::json!({"action":"supersede","label":"old_decision","related_to":[{"label":"new_decision"}]})).await;
+        let r = mem(&server, serde_json::json!({"action":"get","label":"old_decision"})).await;
+        assert!(r.contains("Superseded by") && r.contains("new_decision"), "{r}");
+
+        let trace = r#"{"task_signature":"fix build","strategy":"retry blindly","success":false}"#;
+        let r = mem(&server, serde_json::json!({"action":"set","label":"Trace_1_build","content":trace,"memory_type":"reasoning-trace"})).await;
+        assert!(r.contains("Saved"), "{r}");
+        let r = mem(&server, serde_json::json!({"action":"recall","trigger":"before_task"})).await;
+        assert!(r.contains("[FAILED] fix build"), "{r}");
+
+        // review → dismiss
+        mem(&server, serde_json::json!({"action":"set","label":"Claude-Code","content":"uses hooks"})).await;
+        let r = mem(&server, serde_json::json!({"action":"set","label":"claude_code","content":"entirely unrelated words about gardening"})).await;
+        assert!(r.contains("possible duplicate"), "{r}");
+        let r = mem(&server, serde_json::json!({"action":"dismiss","label":"claude_code","related_to":[{"label":"Claude-Code"}]})).await;
+        assert!(r.contains("Dismissed"), "{r}");
+        let r = mem(&server, serde_json::json!({"action":"review"})).await;
+        assert!(r.contains("empty"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn writes_without_candidates_do_not_wait_for_the_dedup_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server(dir.path());
+        let guard = server.state.dedup_lock.lock().await; // another write is "embedding"
+
+        // Empty store: nothing to compare, so no queueing.
+        let quick = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mem(&server, serde_json::json!({"action":"set","label":"first_note","content":"alpha"})),
+        )
+        .await
+        .expect("a write with no candidates must not wait for the dedup lock");
+        assert!(quick.contains("Saved"), "{quick}");
+
+        // With a candidate present the write must wait its turn.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            mem(&server, serde_json::json!({"action":"set","label":"second_note","content":"beta"})),
+        )
+        .await;
+        assert!(blocked.is_err(), "a write with candidates should queue behind the lock");
+        drop(guard);
+        let done = mem(&server, serde_json::json!({"action":"set","label":"second_note","content":"beta"})).await;
+        assert!(done.contains("Saved"), "{done}");
+    }
+
+    #[tokio::test]
+    async fn embedding_failure_starts_a_backoff() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = test_config(dir.path());
+        config.embedding_base_url = "http://127.0.0.1:1/v1".to_string(); // nothing listens
+        let store = MemoryBlockStore::in_memory().unwrap();
+        let mut state = AppState::new(config, store);
+        state.dedup = crate::memory_blocks::DedupConfig::defaults();
+        let server = McpServer::new(Arc::new(state));
+
+        mem(&server, serde_json::json!({"action":"set","label":"seed_one","content":"cats"})).await;
+        assert!(server.state.embed_backoff_until.lock().unwrap().is_none());
+        mem(&server, serde_json::json!({"action":"set","label":"seed_two","content":"dogs"})).await;
+        let until = server.state.embed_backoff_until.lock().unwrap().expect("backoff set");
+        assert!(until > std::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn cosine_path_merges_by_meaning_not_wording() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server_with_embeddings(dir.path(), &fake_embedding_server());
+        mem(&server, serde_json::json!({"action":"set","label":"pets","content":"cat facts for the household"})).await;
+        // Different words, same vector: characters alone would not reach 0.95.
+        let r = mem(&server, serde_json::json!({"action":"set","label":"pet_notes","content":"kitten information, nothing alike"})).await;
+        assert!(r.contains("Merged"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn new_block_vector_is_cached_once_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server_with_embeddings(dir.path(), &fake_embedding_server());
+        mem(&server, serde_json::json!({"action":"set","label":"cat_seed","content":"cat notes"})).await;
+        let r = mem(&server, serde_json::json!({"action":"set","label":"dog_notes","content":"dog notes"})).await;
+        assert!(r.contains("Saved"), "{r}");
+        let store = server.state.memory_store.lock().await;
+        let model = server.state.config.embedding_model.clone();
+        let saved = store.get_block("dog_notes").unwrap().unwrap();
+        assert!(store
+            .cached_embeddings(&model, std::slice::from_ref(&saved))
+            .contains_key("dog_notes"));
+    }
+
+    /// Live check against a real embedding server. Skipped unless
+    /// `OPENKB_LIVE_EMBED` names an OpenAI-compatible base URL, e.g.
+    /// `OPENKB_LIVE_EMBED=http://127.0.0.1:8000/v1 cargo test live_ -- --ignored`.
+    /// The API key comes from the usual resolution (env, or omlx settings for local URLs).
+    #[tokio::test]
+    #[ignore]
+    async fn live_embedding_server_thresholds() {
+        let Ok(url) = std::env::var("OPENKB_LIVE_EMBED") else { return };
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = test_config(dir.path());
+        config.embedding_base_url = url.clone();
+        config.embedding_model = std::env::var("OPENKB_LIVE_MODEL")
+            .unwrap_or_else(|_| "embeddinggemma-300m-bf16".to_string());
+        let store = MemoryBlockStore::in_memory().expect("in-memory store");
+        let mut state = AppState::new(config, store);
+        state.dedup = crate::memory_blocks::DedupConfig::defaults();
+        let server = McpServer::new(Arc::new(state));
+
+        let base = "배포 스크립트 실행 전에 AWS_PROFILE을 설정해야 한다";
+        let r = mem(&server, serde_json::json!({"action":"set","label":"deploy_env","content":base})).await;
+        assert!(r.contains("Saved"), "{r}");
+        assert!(server.state.embed_backoff_until.lock().unwrap().is_none(), "server unreachable: backoff set");
+
+        // Near-identical wording: cosine ~0.98, above merge (0.95).
+        let r = mem(&server, serde_json::json!({"action":"set","label":"deploy_env_copy","content":"배포 스크립트 실행 전에 AWS_PROFILE을 설정해야 합니다"})).await;
+        assert!(r.contains("Merged"), "near-duplicate should merge: {r}");
+
+        // English paraphrase: cosine ~0.86, between review (0.75) and merge (0.95).
+        let r = mem(&server, serde_json::json!({"action":"set","label":"deploy_env_en","content":"Set AWS_PROFILE before running the deploy script"})).await;
+        assert!(r.contains("possible duplicate"), "paraphrase should be queued for review: {r}");
+
+        // Unrelated: cosine ~0.1, plain save.
+        let r = mem(&server, serde_json::json!({"action":"set","label":"lunch_note","content":"오늘 점심은 김치찌개를 먹었다"})).await;
+        assert!(r.contains("Saved") && !r.contains("possible duplicate"), "{r}");
     }
 
     // -- AppState creation --

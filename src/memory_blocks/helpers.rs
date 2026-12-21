@@ -48,7 +48,8 @@ pub(crate) fn infer_memory_type(label: &str, tags: &[String]) -> String {
 /// Returns the prefix (e.g., "ErrorPattern" from "ErrorPattern_2603281000_login")
 /// or None if no recognized prefix pattern.
 pub(crate) fn extract_label_prefix(label: &str) -> Option<String> {
-    let re = Regex::new(r"^([A-Za-z][\w-]*?)_\d").ok()?;
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^([A-Za-z][\w-]*?)_\d").expect("valid regex"));
     re.captures(label).map(|c| c[1].to_string())
 }
 
