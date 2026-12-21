@@ -630,7 +630,7 @@ fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "openkb_memory",
-            "description": "Memory actions entrypoint: remember/set, get, list, search, recall, distill, handoff, update, replace, delete, consolidate, stats, promote. Example: {\"action\":\"recall\",\"trigger\":\"session_start\"}.",
+            "description": "Memory actions entrypoint: remember/set, get, list, search, recall, distill, handoff, update, replace, delete, consolidate, stats, promote, related, supersede, review, dismiss. Recall triggers: session_start, before_task, before_delegate, on_failure. Writes dedup: a 'Merged' reply means no new block was created. Example: {\"action\":\"recall\",\"trigger\":\"session_start\"}.",
             "inputSchema": serde_json::to_value(schema_for!(MemoryParams)).unwrap_or(json!({"type":"object"}))
         }),
     ]

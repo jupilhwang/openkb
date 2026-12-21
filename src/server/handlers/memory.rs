@@ -979,13 +979,13 @@ impl McpServer {
                 "Merged",
                 &format!("'{label}' duplicates '{into}' (similarity {score:.2}); folded in, no new block"),
             ),
-            Ok(_) => {
+            Ok(outcome) => {
                 let saved = store.get_block(&label).ok().flatten();
                 let dur = saved
                     .as_ref()
                     .map(|b| b.durability.as_str())
                     .unwrap_or("candidate");
-                status(
+                let mut msg = status(
                     "✅",
                     "Distilled",
                     &format!(
@@ -994,7 +994,14 @@ impl McpServer {
                         dur,
                         content.len()
                     ),
-                )
+                );
+                if let WriteOutcome::Review { with, score } = outcome {
+                    msg.push_str(&format!(
+                        "\n⚠️ possible duplicate of '{with}' (similarity {score:.2}); \
+                         queued for review (memory action 'review')"
+                    ));
+                }
+                msg
             }
             Err(e) => status("❌", "Error", &e.to_string()),
         }

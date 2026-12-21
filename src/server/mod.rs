@@ -172,7 +172,7 @@ impl McpServer {
 
     #[tool(
         name = "openkb_memory",
-        description = "Single entrypoint for memory actions: remember/set, get, list, search, recall, distill, handoff, update, replace, delete, consolidate, stats, promote. Use at session start (recall), when a durable decision/error pattern/preference is learned (remember/distill with tags), or at session end (handoff). Do not use for document search (use openkb_search). Example: {\"action\":\"remember\",\"label\":\"ErrorPattern_x\",\"content\":\"...\",\"tags\":[\"error-pattern\"]}."
+        description = "Single entrypoint for memory actions: remember/set, get, list, search, recall, distill, handoff, update, replace, delete, consolidate, stats, promote, related, supersede, review, dismiss. Recall triggers: session_start, before_task, before_delegate, on_failure. A 'Merged' write reply means no new block was created. Use at session start (recall), when a durable decision/error pattern/preference is learned (remember/distill with tags), or at session end (handoff). Do not use for document search (use openkb_search). Example: {\"action\":\"remember\",\"label\":\"ErrorPattern_x\",\"content\":\"...\",\"tags\":[\"error-pattern\"]}."
     )]
     async fn openkb_memory(&self, #[tool(aggr)] params: MemoryParams) -> String {
         self.handle_agent_memory(params).await
@@ -396,6 +396,15 @@ mod tests {
         assert!(r.contains("Dismissed"), "{r}");
         let r = mem(&server, serde_json::json!({"action":"review"})).await;
         assert!(r.contains("empty"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn distill_reports_possible_duplicate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server(dir.path());
+        mem(&server, serde_json::json!({"action":"distill","label":"Analysis-Hooks","content":"uses hooks"})).await;
+        let r = mem(&server, serde_json::json!({"action":"distill","label":"analysis_hooks","content":"entirely unrelated words about gardening"})).await;
+        assert!(r.contains("Distilled") && r.contains("possible duplicate"), "{r}");
     }
 
     #[tokio::test]
