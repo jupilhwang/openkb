@@ -220,6 +220,24 @@ pub enum MemoryAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Promote repeated failures to rules and repeated successful tasks to skills.
+    Improve {
+        /// Write rule blocks, the rules file section, and SKILL.md drafts.
+        #[arg(long)]
+        apply: bool,
+        /// Managed rules file (default: ~/.agents/AGENTS.md).
+        #[arg(long)]
+        rules_file: Option<String>,
+        /// Skills directory (default: ~/.agents/skills).
+        #[arg(long)]
+        skills_dir: Option<String>,
+        /// Repeated-failure threshold for a durable rule.
+        #[arg(long, default_value_t = 2)]
+        min_errors: usize,
+        /// Repeated-success threshold for a skill draft.
+        #[arg(long, default_value_t = 3)]
+        min_skills: usize,
+    },
 }
 
 /// Execute the memory subcommand with the default store.
@@ -340,6 +358,21 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
         MemoryAction::AutoPromote { dry_run } => {
             actions::handle_auto_promote(store, *dry_run, json_output)
         }
+        MemoryAction::Improve {
+            apply,
+            rules_file,
+            skills_dir,
+            min_errors,
+            min_skills,
+        } => actions::handle_improve(
+            store,
+            *apply,
+            rules_file.as_deref(),
+            skills_dir.as_deref(),
+            *min_errors,
+            *min_skills,
+            json_output,
+        ),
     }
 }
 

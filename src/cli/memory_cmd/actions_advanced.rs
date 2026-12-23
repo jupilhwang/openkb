@@ -7,6 +7,9 @@ use serde_json::json;
 
 use crate::cli::common;
 use crate::cli::formatter;
+use std::path::PathBuf;
+
+use crate::memory_blocks::improve::{ImproveOptions, improve};
 use crate::memory_blocks::{MemoryBlock, MemoryBlockStore};
 use crate::types::{CONSOLIDATION_DECAY_THRESHOLD, CONSOLIDATION_SIMILARITY_THRESHOLD};
 
@@ -339,6 +342,64 @@ pub fn handle_auto_promote(
             }
             formatter::print_text(&lines.join("\n"));
         }
+    }
+    Ok(())
+}
+
+pub fn handle_improve(
+    store: &MemoryBlockStore,
+    apply: bool,
+    rules_file: Option<&str>,
+    skills_dir: Option<&str>,
+    min_errors: usize,
+    min_skills: usize,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let default_home = std::env::var_os("HOME").map(PathBuf::from);
+    let rules_path = rules_file
+        .map(PathBuf::from)
+        .or_else(|| default_home.as_ref().map(|h| h.join(".agents").join("AGENTS.md")));
+    let skills_path = skills_dir
+        .map(PathBuf::from)
+        .or_else(|| default_home.as_ref().map(|h| h.join(".agents").join("skills")));
+
+    let report = improve(
+        store,
+        &ImproveOptions {
+            apply,
+            rules_file: rules_path,
+            skills_dir: skills_path,
+            min_errors,
+            min_skills,
+        },
+    )?;
+
+    if json_output {
+        formatter::print_json(&json!({
+            "status": "ok",
+            "result": serde_json::to_value(&report)?,
+        }));
+    } else {
+        let mut lines = vec![format!(
+            "Self-improve ({}{}): {} rule candidate(s), {} skill candidate(s)",
+            if apply { "applied" } else { "dry-run" },
+            if report.rules_file_updated { ", rules file updated" } else { "" },
+            report.rules.len(),
+            report.skills.len()
+        )];
+        for rule in &report.rules {
+            lines.push(format!(
+                "  rule {} ({}x, written={})",
+                rule.label, rule.count, rule.written
+            ));
+        }
+        for skill in &report.skills {
+            lines.push(format!(
+                "  skill {} ({} ok, {} failed, created={})",
+                skill.slug, skill.successes, skill.failures, skill.created
+            ));
+        }
+        formatter::print_text(&lines.join("\n"));
     }
     Ok(())
 }

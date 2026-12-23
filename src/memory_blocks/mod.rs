@@ -31,6 +31,7 @@ mod dedup;
 mod embedding_cache;
 mod graph;
 mod helpers;
+pub mod improve;
 mod recall;
 mod retention;
 mod schema;
