@@ -15,7 +15,7 @@ use rusqlite::params;
 use crate::error::Result;
 use crate::types::Document;
 
-use super::graph::{mentions_label, REL_LINKS_TO, REL_MENTIONS};
+use super::graph::{REL_LINKS_TO, REL_MENTIONS};
 use super::helpers::extract_wiki_links;
 use super::MemoryBlockStore;
 
@@ -60,6 +60,17 @@ fn markdown_targets(content: &str) -> Vec<String> {
     let re = RE.get_or_init(|| Regex::new(r"\]\(\s*<?([^)\s>]+)>?(?:\s+[^)]*)?\)").unwrap());
     re.captures_iter(content)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .collect()
+}
+
+/// Lowercased token candidates for mention matching. Scanning tokens keeps
+/// graph sync O(content) instead of O(documents × labels/titles).
+fn mention_tokens(content: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}_./-]+").unwrap());
+    re.find_iter(content)
+        .map(|m| m.as_str().to_lowercase())
+        .filter(|t| label_weight(t) >= MENTION_MIN_LABEL)
         .collect()
 }
 
@@ -187,6 +198,8 @@ impl MemoryBlockStore {
 
         let mut by_path: HashMap<String, String> = HashMap::new();
         let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        let mut mention_targets: HashMap<String, String> = HashMap::new();
+        let mut mention_ambiguous: HashSet<String> = HashSet::new();
         for (id, path, title) in &doc_rows {
             if !path.is_empty() {
                 by_path.insert(normalize_path(path), id.clone());
@@ -194,28 +207,39 @@ impl MemoryBlockStore {
             if !title.is_empty() {
                 by_name.entry(title.to_lowercase()).or_default().push(id.clone());
             }
-            if let Some(name) = normalize_path(path).rsplit('/').next() {
-                if !name.is_empty() && !by_name
-                    .get(&name.to_lowercase())
-                    .map(|v| v.contains(id))
-                    .unwrap_or(false)
-                {
-                    by_name.entry(name.to_lowercase()).or_default().push(id.clone());
+            for candidate in [title.as_str(), path.as_str()] {
+                let lowered = candidate.to_lowercase();
+                if label_weight(&lowered) < MENTION_MIN_LABEL {
+                    continue;
+                }
+                if mention_ambiguous.contains(&lowered) {
+                    continue;
+                }
+                if let Some(existing) = mention_targets.get(&lowered) {
+                    if existing != id {
+                        mention_targets.remove(&lowered);
+                        mention_ambiguous.insert(lowered);
+                    }
+                } else {
+                    mention_targets.insert(lowered, id.clone());
                 }
             }
         }
         let memory_labels: HashSet<&str> = memory.iter().map(|(l, _)| l.as_str()).collect();
-        let memory_lower: Vec<(String, String)> = memory
-            .iter()
-            .map(|(l, c)| (l.to_lowercase(), c.to_lowercase()))
-            .collect();
+        let mut memory_mentions: HashMap<String, String> = HashMap::new();
+        for (label, _) in &memory {
+            if label_weight(label) >= MENTION_MIN_LABEL {
+                memory_mentions.insert(label.to_lowercase(), label.clone());
+            }
+        }
 
         for doc in docs {
             tx.execute("DELETE FROM doc_edges WHERE src = ?1", params![doc.id])?;
         }
-        for (label, _) in &memory {
-            tx.execute("DELETE FROM doc_edges WHERE src = ?1", params![label])?;
-        }
+        tx.execute(
+            "DELETE FROM doc_edges WHERE src IN (SELECT label FROM memory_blocks)",
+            [],
+        )?;
 
         let mut inserted = 0usize;
         let mut add_edge = |src: &str, dst: &str, relation: &str| -> Result<()> {
@@ -231,7 +255,6 @@ impl MemoryBlockStore {
         };
 
         for doc in docs {
-            let content_lower = doc.content.to_lowercase();
             // Explicit markdown links to other documents.
             for target in markdown_targets(&doc.content) {
                 if let Some(dst) = resolve_doc_target(&target, &doc.path, &by_path, &by_name) {
@@ -251,42 +274,29 @@ impl MemoryBlockStore {
                     }
                 }
             }
-            // Memory labels mentioned in document content.
-            for (label, _) in memory_lower.iter().map(|(l, _)| (l, ())) {
-                if label_weight(label) >= MENTION_MIN_LABEL && mentions_label(&content_lower, label) {
-                    let original = memory
-                        .iter()
-                        .find(|(orig, _)| orig.to_lowercase() == *label)
-                        .map(|(orig, _)| orig.as_str())
-                        .unwrap_or(label.as_str());
-                    add_edge(&doc.id, original, REL_MENTIONS)?;
-                }
-            }
-            // Long document titles mentioned as whole tokens.
-            for (id, _path, title) in &doc_rows {
-                if id == &doc.id || label_weight(title) < MENTION_MIN_LABEL {
+            // Mention tokens: memory labels and long document titles/paths.
+            let mut seen_tokens: HashSet<String> = HashSet::new();
+            for token in mention_tokens(&doc.content) {
+                if !seen_tokens.insert(token.clone()) {
                     continue;
                 }
-                if mentions_label(&content_lower, &title.to_lowercase()) {
-                    add_edge(&doc.id, id, REL_MENTIONS)?;
+                if let Some(label) = memory_mentions.get(&token) {
+                    add_edge(&doc.id, label, REL_MENTIONS)?;
+                }
+                if let Some(dst) = mention_targets.get(&token) {
+                    add_edge(&doc.id, dst, REL_MENTIONS)?;
                 }
             }
         }
 
         // Memory blocks naming documents by title/path.
-        for (label, content_lower) in &memory_lower {
-            for (doc_id, path, title) in &doc_rows {
-                let mut mentioned = false;
-                for candidate in [title.as_str(), path.as_str()] {
-                    let lowered = candidate.to_lowercase();
-                    if label_weight(&lowered) >= MENTION_MIN_LABEL
-                        && mentions_label(content_lower, &lowered)
-                    {
-                        mentioned = true;
-                        break;
-                    }
+        for (label, content) in &memory {
+            let mut seen_tokens: HashSet<String> = HashSet::new();
+            for token in mention_tokens(content) {
+                if !seen_tokens.insert(token.clone()) {
+                    continue;
                 }
-                if mentioned {
+                if let Some(doc_id) = mention_targets.get(&token) {
                     add_edge(label, doc_id, REL_MENTIONS)?;
                 }
             }
