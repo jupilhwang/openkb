@@ -111,6 +111,31 @@ pub fn rank_texts(
     ranked
 }
 
+/// Fuse lexical ranking with optional semantic vector ranking.
+///
+/// Semantic mode uses vector order when available and falls back to lexical.
+/// Hybrid mode applies RRF over lexical order and vector rank order.
+pub fn rank_texts_with_semantic(
+    texts: &[String],
+    query: &str,
+    mode: SearchMode,
+    semantic: &[(usize, f64)],
+    limit: usize,
+) -> Vec<(usize, f64)> {
+    let lexical = rank_texts(texts, query, mode, usize::MAX);
+    let mut sem = semantic.to_vec();
+    sem.retain(|(idx, _)| *idx < texts.len());
+    sem.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let ranked = match mode {
+        SearchMode::Semantic if !sem.is_empty() => sem,
+        SearchMode::Hybrid if !sem.is_empty() => rrf_merge(&[lexical, sem]),
+        _ => lexical,
+    };
+    let mut ranked = ranked;
+    ranked.truncate(limit);
+    ranked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +167,30 @@ mod tests {
         let ranked = rank_texts(&texts(), "pattern", SearchMode::Hybrid, 5);
         assert_eq!(ranked.len(), 2);
         assert!(ranked[0].1 > 0.0);
+    }
+
+    #[test]
+    fn semantic_ranking_uses_vectors_and_hybrid_fuses_with_lexical() {
+        let texts = vec![
+            "alpha only".to_string(),
+            "beta only".to_string(),
+            "gamma only".to_string(),
+        ];
+        let semantic = vec![(2, 0.99), (0, 0.5)];
+        let semantic_only = rank_texts_with_semantic(&texts, "alpha", SearchMode::Semantic, &semantic, 10);
+        assert_eq!(semantic_only[0].0, 2);
+        let hybrid = rank_texts_with_semantic(&texts, "alpha", SearchMode::Hybrid, &semantic, 10);
+        assert!(hybrid.iter().any(|(i, _)| *i == 2));
+        assert!(hybrid.iter().any(|(i, _)| *i == 0));
+        let fallback = rank_texts_with_semantic(&texts, "alpha", SearchMode::Semantic, &[], 10);
+        assert_eq!(fallback[0].0, 0);
+    }
+
+    #[test]
+    fn rrf_merge_fuses_rankings() {
+        let merged = rrf_merge(&[vec![(0, 1.0)], vec![(0, 0.5), (1, 0.4)]]);
+        assert_eq!(merged[0].0, 0);
+        assert!(merged.iter().any(|(i, _)| *i == 1));
     }
 
     #[test]

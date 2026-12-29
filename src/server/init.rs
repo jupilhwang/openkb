@@ -209,12 +209,27 @@ async fn boot_index_core(state: Arc<AppState>, write_fts: bool) -> usize {
             bm25.add_document(&doc.id, &tokens);
             doc_map.insert(doc.id.clone(), doc.clone());
         }
-        (doc_map, bm25, docs.len())
+        (doc_map, bm25, docs.len(), docs)
     })
     .await
-    .unwrap_or_else(|_| (HashMap::new(), crate::bm25::BM25Search::new(), 0));
+    .unwrap_or_else(|_| {
+        (
+            HashMap::new(),
+            crate::bm25::BM25Search::new(),
+            0,
+            Vec::new(),
+        )
+    });
 
-    let (doc_map, bm25, doc_count) = result;
+    let (doc_map, bm25, doc_count, docs) = result;
+    if let Err(e) = state
+        .memory_store
+        .lock()
+        .await
+        .sync_document_graph(&docs, true)
+    {
+        eprintln!("[openkb] document graph sync failed: {e}");
+    }
     *state.documents.lock().await = doc_map;
     *state.bm25_index.lock().await = bm25;
     state.indexing_complete.store(true, Ordering::Release);
@@ -288,14 +303,22 @@ pub async fn load_docs_from_db(state: Arc<AppState>) -> bool {
             bm25.add_document(&doc.id, &tokens);
             doc_map.insert(doc.id.clone(), doc.clone());
         }
-        Some((doc_map, bm25, docs.len()))
+        Some((doc_map, bm25, docs.len(), docs))
     })
     .await
     .ok()
     .flatten();
-    let Some((doc_map, bm25, count)) = result else {
+    let Some((doc_map, bm25, count, docs)) = result else {
         return false;
     };
+    if let Err(e) = state
+        .memory_store
+        .lock()
+        .await
+        .sync_document_graph(&docs, true)
+    {
+        eprintln!("[openkb] document graph sync failed: {e}");
+    }
     *state.documents.lock().await = doc_map;
     *state.bm25_index.lock().await = bm25;
     state.indexing_complete.store(true, Ordering::Release);
@@ -332,6 +355,13 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
         return Ok(0);
     };
     fts_backfill_blocking(&conn, &docs);
+    if let Ok(store) =
+        crate::memory_blocks::MemoryBlockStore::new(&config.cache_dir.join("memory.sqlite"))
+    {
+        if let Err(e) = store.sync_document_graph(&docs, false) {
+            eprintln!("[openkb] document graph sync failed: {e}");
+        }
+    }
     let key = crate::config::resolve_api_key(&config.embedding_base_url);
     let client = crate::semantic::OllamaEmbeddingClient::new(
         &config.embedding_base_url,
@@ -550,6 +580,14 @@ mod tests {
         boot_index(state.clone()).await;
         let docs = state.documents.lock().await;
         assert!(docs.values().any(|d| d.content.contains("vfs unique_token")));
+        let doc_id = docs
+            .values()
+            .find(|d| d.content.contains("vfs unique_token"))
+            .unwrap()
+            .id
+            .clone();
+        drop(docs);
+        assert!(state.memory_store.lock().await.doc_node_exists(&doc_id).unwrap());
         let bm25 = state.bm25_index.lock().await;
         let results = bm25.search(&["unique_token".to_string()], 5);
         assert!(!results.is_empty());
@@ -573,6 +611,13 @@ mod tests {
         let fts = crate::fts5::FTS5Search::new("").unwrap();
         let results = fts.search(&conn, "unique_term", 5).unwrap();
         assert!(!results.is_empty(), "fts results empty");
+        let doc_id = crate::indexer::index_vfs_resources(&config.vfs_root)
+            .remove(0)
+            .id;
+        let store =
+            crate::memory_blocks::MemoryBlockStore::new(&config.cache_dir.join("memory.sqlite"))
+                .unwrap();
+        assert!(store.doc_node_exists(&doc_id).unwrap());
     }
 
 

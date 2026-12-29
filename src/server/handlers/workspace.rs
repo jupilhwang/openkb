@@ -23,6 +23,12 @@ impl McpServer {
 
     pub(crate) async fn reload_vfs_docs(&self) {
         let docs = crate::indexer::index_vfs_resources(&self.state.config.vfs_root);
+        {
+            let store = self.state.memory_store.lock().await;
+            if let Err(e) = store.sync_document_graph(&docs, false) {
+                eprintln!("[openkb] document graph sync failed: {e}");
+            }
+        }
         let mut doc_map = self.state.documents.lock().await;
         let mut bm25 = self.state.bm25_index.lock().await;
         for doc in &docs {
@@ -313,8 +319,19 @@ async fn refresh_due(vfs: &VirtualFs, store: &ResourceStore, config: &Config) ->
     }
 }
 
+fn skill_store(vfs: &VirtualFs) -> SkillStore {
+    let root = if let Ok(dir) = std::env::var("OPENKB_SKILLS_DIR") {
+        std::path::PathBuf::from(dir)
+    } else if let Ok(home) = std::env::var("HOME") {
+        std::path::PathBuf::from(home).join(".agents").join("skills")
+    } else {
+        vfs.root().join("skills")
+    };
+    SkillStore::new(root)
+}
+
 fn skills_list(vfs: &VirtualFs) -> String {
-    let skills = SkillStore::new(vfs.root().join("skills"));
+    let skills = skill_store(vfs);
     match skills.list() {
         Ok(list) if list.is_empty() => status("ℹ️", "No skills", "no skills installed"),
         Ok(list) => list
@@ -331,7 +348,7 @@ fn skills_load(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
         Ok(v) => v,
         Err(e) => return status("❌", "Error", &e),
     };
-    let skills = SkillStore::new(vfs.root().join("skills"));
+    let skills = skill_store(vfs);
     match skills.load(name) {
         Ok(skill) => format!(
             "# {}\n\n{}\n\n{}",
@@ -344,7 +361,7 @@ fn skills_load(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
 fn skills_search(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
     let query = params.query.as_deref().unwrap_or("");
     let limit = params.limit.unwrap_or(10);
-    let skills = SkillStore::new(vfs.root().join("skills"));
+    let skills = skill_store(vfs);
     match skills.search(query, limit) {
         Ok(list) if list.is_empty() => status("ℹ️", "No matches", "no skills matched"),
         Ok(list) => list
@@ -565,6 +582,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn workspace_skills_list_and_load() {
         let dir = tempfile::TempDir::new().unwrap();
         let server = server_with_root(dir.path());
@@ -575,6 +593,8 @@ mod tests {
             "---\nname: demo\ndescription: demo skill\n---\n\n# Demo\nbody",
         )
         .unwrap();
+        let skills_root = dir.path().join("vfs/skills");
+        std::env::set_var("OPENKB_SKILLS_DIR", &skills_root);
 
         let out = server.handle_workspace(params("skills")).await;
         assert!(out.contains("demo: demo skill"), "got: {out}");
@@ -583,6 +603,7 @@ mod tests {
         load.name = Some("demo".to_string());
         let out = server.handle_workspace(load).await;
         assert!(out.contains("# Demo"), "got: {out}");
+        std::env::remove_var("OPENKB_SKILLS_DIR");
     }
 
     #[tokio::test]

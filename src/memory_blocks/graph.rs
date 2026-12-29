@@ -21,8 +21,10 @@ use super::MemoryBlockStore;
 pub const REL_POSSIBLE_DUPLICATE: &str = "possible_duplicate";
 /// A human decided these two blocks are not duplicates; never flag them again.
 pub const REL_NOT_DUPLICATE: &str = "not_duplicate";
-/// Block whose content names another block's label.
+/// Edge when a document or memory block names another block/document's label/title.
 pub const REL_MENTIONS: &str = "mentions";
+/// Explicit document→document or document→memory link.
+pub const REL_LINKS_TO: &str = "links_to";
 /// Only recent blocks are scanned for mentions.
 const MENTION_WINDOW_DAYS: i64 = 7;
 /// Shorter labels match too much free text to be a useful signal.
@@ -43,6 +45,21 @@ CREATE TABLE IF NOT EXISTS memory_edges (
     PRIMARY KEY (src, dst, relation)
 );
 CREATE INDEX IF NOT EXISTS idx_memory_edges_dst ON memory_edges(dst);
+CREATE TABLE IF NOT EXISTS doc_nodes (
+    doc_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS doc_edges (
+    src TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (src, dst, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_doc_edges_dst ON doc_edges(dst);
 CREATE VIEW IF NOT EXISTS memory_links AS
     SELECT src, dst, relation FROM (
         SELECT b.label AS src,
@@ -53,7 +70,9 @@ CREATE VIEW IF NOT EXISTS memory_links AS
              json_each(CASE WHEN json_valid(b.related_to) THEN b.related_to ELSE '[]' END) j
     ) WHERE dst IS NOT NULL
     UNION
-    SELECT src, dst, relation FROM memory_edges;
+    SELECT src, dst, relation FROM memory_edges
+    UNION
+    SELECT src, dst, relation FROM doc_edges;
 "#;
 
 /// ASCII only: Korean particles (`...v2를 따라`) must not glue to the label.
@@ -94,7 +113,7 @@ pub(crate) fn init(conn: &rusqlite::Connection) -> Result<()> {
             |r| r.get(0),
         )
         .ok()
-        .filter(|sql: &String| !sql.contains("j.type = 'object'"));
+        .filter(|sql: &String| !sql.contains("j.type = 'object'") || !sql.contains("doc_edges"));
     if stale.is_some() {
         conn.execute_batch("DROP VIEW IF EXISTS memory_links;")?;
     }

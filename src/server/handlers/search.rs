@@ -10,9 +10,9 @@ use crate::config::resolve_api_key;
 use crate::fts5::FTS5Search;
 use crate::hybrid::HybridSearch;
 use crate::memory_blocks::{ListFilters, MemoryBlock};
-use crate::memory_search::{rank_texts, SearchMode};
+use crate::memory_search::{rank_texts_with_semantic, SearchMode};
 use crate::reranker::Reranker;
-use crate::semantic::{OllamaEmbeddingClient, SemanticSearch};
+use crate::semantic::{EmbeddingClient, OllamaEmbeddingClient, SemanticSearch};
 use crate::tokenizer::tokenize;
 use crate::types::{Document, HybridResult, SEARCH_EXCLUDED_PATH_PATTERNS, SNIPPET_MAX_LEN};
 use crate::vector_store::VectorStore;
@@ -355,6 +355,95 @@ impl McpServer {
         (!out.is_empty()).then_some(out)
     }
 
+    /// Semantic scores for memory blocks using cached embeddings, lazily
+    /// embedding query and missing block vectors. Returns None on failure so
+    /// callers fall back to lexical ranking.
+    async fn memory_vector_scores(
+        &self,
+        query: &str,
+        blocks: &[MemoryBlock],
+    ) -> Option<HashMap<String, f64>> {
+        if blocks.is_empty() {
+            return None;
+        }
+        let cfg = &self.state.config;
+        let backing_off = self
+            .state
+            .embed_backoff_until
+            .lock()
+            .ok()
+            .map(|t| t.is_some_and(|until| until > std::time::Instant::now()))
+            .unwrap_or(false);
+        if backing_off {
+            return None;
+        }
+        let cached = {
+            let store = self.state.memory_store.lock().await;
+            store.cached_embeddings(&cfg.embedding_model, blocks)
+        };
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(self.state.dedup.embed_timeout_secs.max(1));
+        let client = OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
+            .with_api_key(resolve_api_key(&cfg.embedding_base_url));
+        let mut requests: Vec<(Option<usize>, String)> =
+            vec![(None, format!("{}{}", cfg.embedding_query_prefix, query))];
+        for (i, b) in blocks.iter().enumerate() {
+            if !cached.contains_key(&b.label) {
+                requests.push((Some(i), b.content.clone()));
+            }
+        }
+        let mut query_vec: Option<Vec<f32>> = None;
+        let mut fresh: Vec<(String, String, Vec<f32>)> = Vec::new();
+        let mut missing_vecs: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut failed = false;
+        for chunk in requests.chunks(crate::types::SEMANTIC_BATCH_SIZE) {
+            let texts: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
+            let embs = match tokio::time::timeout_at(deadline, client.embed(texts)).await {
+                Ok(Ok(e)) if e.len() == chunk.len() => e,
+                _ => {
+                    failed = true;
+                    break;
+                }
+            };
+            for ((owner, _), v) in chunk.iter().zip(embs) {
+                if v.is_empty() {
+                    continue;
+                }
+                match owner {
+                    None => query_vec = Some(v),
+                    Some(i) => {
+                        let b = &blocks[*i];
+                        fresh.push((b.label.clone(), b.content.clone(), v.clone()));
+                        missing_vecs.insert(b.label.clone(), v);
+                    }
+                }
+            }
+        }
+        if failed {
+            if let Ok(mut until) = self.state.embed_backoff_until.lock() {
+                *until = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(self.state.dedup.embed_backoff_secs),
+                );
+            }
+        }
+        if !fresh.is_empty() {
+            let store = self.state.memory_store.lock().await;
+            let _ = store.cache_embeddings(&cfg.embedding_model, &fresh);
+        }
+        let query_vec = query_vec?;
+        let mut scores = HashMap::new();
+        for b in blocks {
+            if let Some(v) = cached.get(&b.label).or_else(|| missing_vecs.get(&b.label)) {
+                scores.insert(
+                    b.label.clone(),
+                    crate::vector_store::cosine_similarity(&query_vec, v),
+                );
+            }
+        }
+        (!scores.is_empty()).then_some(scores)
+    }
+
     /// Ranked memory blocks with computed query score.
     pub(crate) async fn collect_memory_ranked(
         &self,
@@ -363,17 +452,19 @@ impl McpServer {
         mode: SearchMode,
         params: &MemorySearchParams<'_>,
     ) -> Result<Vec<(MemoryBlock, f64)>, String> {
-        let store = self.state.memory_store.lock().await;
-        let filters = ListFilters {
-            scope: Some("all".to_string()),
-            project: params.project.map(|p| p.to_string()),
-            include_global: params.project.is_some(),
-            include_event_logs: false,
-            ..Default::default()
+        let blocks = {
+            let store = self.state.memory_store.lock().await;
+            let filters = ListFilters {
+                scope: Some("all".to_string()),
+                project: params.project.map(|p| p.to_string()),
+                include_global: params.project.is_some(),
+                include_event_logs: false,
+                ..Default::default()
+            };
+            store
+                .list_blocks(&filters)
+                .map_err(|e| format!("memory list failed: {e}"))?
         };
-        let blocks = store
-            .list_blocks(&filters)
-            .map_err(|e| format!("memory list failed: {e}"))?;
 
         let mut ranked: Vec<(MemoryBlock, f64)> = if query.is_empty() {
             blocks.into_iter().map(|b| (b, 0.0)).collect()
@@ -382,7 +473,17 @@ impl McpServer {
                 .iter()
                 .map(|b| format!("{} {} {}", b.label, b.description, b.content))
                 .collect();
-            let order = rank_texts(&texts, query, mode, usize::MAX);
+            let mut semantic: Vec<(usize, f64)> = Vec::new();
+            if matches!(mode, SearchMode::Semantic | SearchMode::Hybrid) {
+                if let Some(scores) = self.memory_vector_scores(query, &blocks).await {
+                    semantic = blocks
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, b)| scores.get(&b.label).map(|s| (i, *s)))
+                        .collect();
+                }
+            }
+            let order = rank_texts_with_semantic(&texts, query, mode, &semantic, usize::MAX);
             order
                 .into_iter()
                 .filter_map(|(idx, score)| blocks.get(idx).cloned().map(|b| (b, score)))

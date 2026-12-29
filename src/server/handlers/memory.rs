@@ -214,11 +214,17 @@ impl McpServer {
         block: &MemoryBlock,
     ) -> crate::error::Result<WriteOutcome> {
         let th = self.state.dedup.thresholds;
-        {
+        let fast_outcome = {
             let store = self.state.memory_store.lock().await;
             if store.dedup_candidates(block)?.is_empty() {
-                return store.write_deduped_fresh(block, &HashMap::new(), th);
+                Some(store.write_deduped_fresh(block, &HashMap::new(), th)?)
+            } else {
+                None
             }
+        };
+        if let Some(outcome) = fast_outcome {
+            self.cache_written_block_embedding(block, &outcome).await;
+            return Ok(outcome);
         }
         let _serialized = self.state.dedup_lock.lock().await;
         let candidates = {
@@ -230,22 +236,90 @@ impl McpServer {
         } else {
             self.dedup_scores(block, candidates).await
         };
-        let store = self.state.memory_store.lock().await;
-        let outcome = store.write_deduped_fresh(block, &scores, th)?;
-        // Keep the new block's vector, so the next write does not re-embed it.
-        // Cache the stored content: long blocks are truncated to their limit.
-        if let (Some(v), true) = (
-            block_vec,
-            matches!(outcome, WriteOutcome::Created | WriteOutcome::Review { .. }),
-        ) {
-            if let Ok(Some(saved)) = store.get_block(&block.label) {
+        let outcome = {
+            let store = self.state.memory_store.lock().await;
+            let outcome = store.write_deduped_fresh(block, &scores, th)?;
+            // Keep the new block's vector, so the next write does not re-embed it.
+            // Cache the stored content: long blocks are truncated to their limit.
+            if let (Some(v), true) = (
+                block_vec,
+                matches!(
+                    outcome,
+                    WriteOutcome::Created | WriteOutcome::Review { .. }
+                ),
+            ) {
+                if let Ok(Some(saved)) = store.get_block(&block.label) {
+                    let _ = store.cache_embeddings(
+                        &self.state.config.embedding_model,
+                        &[(saved.label.clone(), saved.content.clone(), v)],
+                    );
+                }
+            }
+            outcome
+        };
+        self.cache_written_block_embedding(block, &outcome).await;
+        Ok(outcome)
+    }
+
+    /// Ensure the written block (or merge survivor) has a cached vector so
+    /// memory semantic search can use every active block.
+    async fn cache_written_block_embedding(&self, block: &MemoryBlock, outcome: &WriteOutcome) {
+        let label = match outcome {
+            WriteOutcome::Created | WriteOutcome::Review { .. } | WriteOutcome::Updated => {
+                block.label.as_str()
+            }
+            WriteOutcome::Merged { into, .. } => into.as_str(),
+        };
+        let cfg = &self.state.config;
+        let Some(saved) = ({
+            let store = self.state.memory_store.lock().await;
+            store.get_block(label).ok().flatten()
+        }) else {
+            return;
+        };
+        {
+            let store = self.state.memory_store.lock().await;
+            if store
+                .cached_embeddings(&cfg.embedding_model, std::slice::from_ref(&saved))
+                .contains_key(&saved.label)
+            {
+                return;
+            }
+        }
+        let backing_off = self
+            .state
+            .embed_backoff_until
+            .lock()
+            .ok()
+            .map(|t| t.is_some_and(|until| until > std::time::Instant::now()))
+            .unwrap_or(false);
+        if backing_off {
+            return;
+        }
+        use crate::semantic::EmbeddingClient;
+        let client = crate::semantic::OllamaEmbeddingClient::new(
+            &cfg.embedding_base_url,
+            &cfg.embedding_model,
+        )
+        .with_api_key(crate::config::resolve_api_key(&cfg.embedding_base_url));
+        match client.embed(vec![saved.content.clone()]).await {
+            Ok(mut embs) if !embs.is_empty() && !embs[0].is_empty() => {
+                let v = embs.remove(0);
+                let store = self.state.memory_store.lock().await;
                 let _ = store.cache_embeddings(
-                    &self.state.config.embedding_model,
+                    &cfg.embedding_model,
                     &[(saved.label.clone(), saved.content.clone(), v)],
                 );
             }
+            _ => {
+                if let Ok(mut until) = self.state.embed_backoff_until.lock() {
+                    *until = Some(
+                        std::time::Instant::now()
+                            + std::time::Duration::from_secs(self.state.dedup.embed_backoff_secs),
+                    );
+                }
+            }
         }
-        Ok(outcome)
     }
 
     /// Character similarity off the async workers: it is O(n·m) per candidate.

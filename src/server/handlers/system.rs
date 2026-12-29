@@ -110,6 +110,12 @@ impl McpServer {
         };
 
         let doc_count = docs.len();
+        {
+            let store = self.state.memory_store.lock().await;
+            if let Err(e) = store.sync_document_graph(&docs, false) {
+                eprintln!("[openkb] document graph sync failed: {e}");
+            }
+        }
 
         // Store documents and rebuild BM25 index
         {

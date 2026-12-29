@@ -74,7 +74,7 @@ impl MemoryBlockStore {
     /// Get 1-hop related blocks: forward refs + reverse refs.
     pub fn get_related(&self, label: &str) -> Result<Vec<RelatedBlock>> {
         validate_label(label)?;
-        if self.get_block(label)?.is_none() {
+        if self.get_block(label)?.is_none() && !self.doc_node_exists(label)? {
             return Err(OpenkbError::NotFound(label.to_string()));
         }
         // Both directions come from memory_links, which covers related_to JSON

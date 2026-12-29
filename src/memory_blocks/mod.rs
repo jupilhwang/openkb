@@ -28,6 +28,7 @@ use crate::types::{
 // Submodules
 mod consolidation;
 mod dedup;
+mod doc_graph;
 mod embedding_cache;
 mod graph;
 mod helpers;

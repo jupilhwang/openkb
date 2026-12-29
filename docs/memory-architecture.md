@@ -361,3 +361,61 @@ embed_backoff_secs = 30    # 실패·시간 초과 후 임베딩 서버를 건�
 - 코사인 경로는 테스트용 가짜 임베딩 서버(OpenAI 호환 HTTP, 같은 프로세스)로 확인한다. 단어가 전혀 달라도 벡터가 같으면 병합되는지, 새 블록 벡터가 저장되는지를 본다.
 - 테스트는 실제 임베딩 서버에 의존하지 않는다. 서버 테스트 설정은 연결 불가 주소(`127.0.0.1:1`)를 쓴다.
 - 실서버 확인: `OPENKB_LIVE_EMBED=http://127.0.0.1:8000/v1 cargo test live_embedding -- --ignored`. omlx의 `embeddinggemma-300m-bf16`으로 서버 경로를 돌려, 동일 문장 병합, 영어 의역 검토 대기, 무관한 문장 저장을 확인한다. 기본 `cargo test`에서는 건너뛴다.
+
+## 13. 벡터 검색 구현과 `sqlite-vec` 비교 (향후 개선 여지)
+
+현재 openkb는 별도 vector DB나 SQLite 확장 없이 SQLite BLOB + 순수 Rust 코사인 계산을 사용한다. 향후 규모/기능 요구가 커지면 `sqlite-vec` 또는 ANN 전용 저장소로 전환할 수 있으므로 차이와 전환 기준을 기록한다.
+
+### 현재 구현
+- 저장: `vec_embeddings(doc_id, model, content_hash, embedding BLOB)`에 little-endian `f32` 벡터 저장 (`src/vector_store.rs`)
+- 메모리 dedup용 캐시: `memory_embeddings(label, model, content_hash, embedding)` (`src/memory_blocks/embedding_cache.rs`)
+- 검색: `WHERE model = ?`로 해당 모델 임베딩을 모두 읽어 Rust에서 코사인 유사도를 계산하고 top-k 정렬 (선형 스캔, ANN 인덱스 없음)
+- DB 커넥션을 잡은 상태에서 스캔하므로 검색 중 쓰기가 대기할 수 있음
+- 블록 상한이 2000개이고 768차원 `f32` 기준 약 6MB 수준이라 로컬 단일 사용자 환경에서는 충분함
+- 장점: `rusqlite` 외 native extension이 없어 빌드/배포/CI가 단순하고, dedup의 코사인 로직과 함수를 공유하며, in-memory SQLite 테스트가 쉽다
+
+### `sqlite-vec` 사용 시 차이
+| 항목 | 현재 구현 (Rust) | `sqlite-vec` |
+|---|---|---|
+| 저장 | 일반 테이블의 `f32` BLOB | `vec0` 가상 테이블 |
+| 검색 | 전체 행을 Rust로 읽어 코사인 계산 | SQL `MATCH ... k = ?` KNN 쿼리 |
+| 인덱스 | 선형 스캔 | 기본은 완전 탐색 KNN (ANN 인덱스는 아님; 버전별 기능 확인 필요) |
+| 필터 | SQL로 doc_id를 거른 뒤 Rust에서 재계산 | metadata column + SQL WHERE와 KNN 조합 |
+| 벡터 타입 | `f32`만 | `float32`/`int8`/`bit` 등 |
+| 거리 함수 | 코사인만 | 메트릭 확장 가능 |
+| 의존성 | 순수 Rust, 추가 extension 없음 | loadable extension 또는 static link 필요 |
+| 배포 | 아키텍처별 추가 바이너리 불필요 | macOS/Linux/컨테이너별 extension 배포·로드 경로 관리 필요 |
+| 성능 | BLOB deserialize + Vec 할당 + Rust 루프 | C/SIMD 내부 루프, SQLite 호출 한 번으로 처리 |
+| 메모리/락 | 검색 중 전체 임베딩을 Rust로 로드, DB 커넥션 유지 | SQLite 내부 스캔으로 Rust 복사 감소 |
+| 유연성 | dedup 등 커스텀 점수 로직 재사용 쉬움 | SQL 가상 테이블 API에 맞춰야 함 |
+
+### 실질적 판단
+- 둘 다 정확 KNN(완전 탐색)이므로 수십만 벡터 이상에서 ANN이 필요하면 `sqlite-vec`보다 FAISS/USearch/LanceDB/Qdrant 같은 ANN 인덱스가 필요하다.
+- 현재 규모(수천 블록 이하, 로컬)에서는 Rust 구현 유지가 의존성/배포 측면에서 유리하다.
+- `sqlite-vec`의 이득이 커지는 조건: 블록 수만 개 이상 + 검색 지연 민감 + metadata 필터 조합 + int8/bit 양자화 또는 다양한 거리 함수 필요.
+- 전환 시 작업: `vec_embeddings`/`memory_embeddings` 스키마 마이그레이션과 재임베딩(backfill), extension 배포 경로(또는 static link), CI/플랫폼 빌드 검증, 검색 결과 랭킹 회귀 테스트.
+- 전환 전까지는 현재 `VectorStore::search`의 선형 스캔 비용을 측정(벡터 수·latency)해 전환 트리거를 정하고, 필요하면 DB 락 밖으로 임베딩 로드를 옮기는 최적화를 먼저 검토한다.
+
+## 14. 문서와 메모리 양쪽 벡터 + 그래프 저장 (구현, 2026-12-29)
+
+문서(resource/document)와 메모리 블록 모두 검색용 벡터와 통합 그래프 노드/엣지를 갖는다.
+
+### 문서 그래프 (`src/memory_blocks/doc_graph.rs`)
+- 테이블: `doc_nodes(doc_id, path, title, content_type, updated_at)`, `doc_edges(src, dst, relation, created_at)`
+- `memory_links` 뷰가 `related_to` JSON + `memory_edges` + `doc_edges`를 UNION하므로 문서와 메모리가 하나의 그래프로 연결됨
+- 자동 엣지 추출:
+  - Markdown 링크(`](target)`) → 문서→문서 `links_to` (상대 경로/절대 경로/basename 해석)
+  - Wiki 링크(`[[Page]]`) → 대상이 메모리 label이면 문서→메모리 `references`, 문서 title이면 문서→문서 `references`
+  - 문서 내용이 mention 규칙(whole-token, label weight ≥ 12)에 맞는 메모리 label/title을 언급하면 `mentions`
+  - 메모리 내용이 문서 title/path를 언급하면 메모리→문서 `mentions`
+- 문서 id도 `get_related`, `backlink_count`, `traverse`에서 메모리 label과 동일하게 동작
+- 동기화 지점: `boot_index_core`/`load_docs_from_db`(전체 prune), `sync_vfs_index`, `system_index`, `reload_vfs_docs`
+
+### 메모리 벡터 검색 (`src/server/handlers/search.rs`, `src/memory_search.rs`)
+- `memory_embeddings`를 dedup 캐시뿐 아니라 검색용 벡터로도 사용
+- 메모리 쓰기(`write_block`)는 후보 유무와 관계없이 새/병합/수정 블록의 임베딩을 캐시함
+- 메모리 검색의 `semantic`/`hybrid` 모드:
+  - 쿼리 임베딩 + 누락 블록 벡터를 `embed_timeout_secs` 예산 안에서 lazy backfill
+  - `semantic`은 벡터 순위, `hybrid`는 기존 BM25/substring 순위와 벡터 순위를 RRF(k=60)로 합침
+  - 임베딩 서버 실패/backoff 시 기존 lexical 검색으로 폴백
+- 회귀 테스트: `doc_graph` 단위 테스트, `memory_search` 랭킹 테스트, fake embedding 서버를 쓰는 `memory_semantic_search_uses_embeddings_even_without_keyword_overlap` 포함 `cargo test` 731개 통과.

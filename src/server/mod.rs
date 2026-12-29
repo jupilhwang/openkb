@@ -445,10 +445,11 @@ mod tests {
         let server = McpServer::new(Arc::new(state));
 
         mem(&server, serde_json::json!({"action":"set","label":"seed_one","content":"cats"})).await;
-        assert!(server.state.embed_backoff_until.lock().unwrap().is_none());
-        mem(&server, serde_json::json!({"action":"set","label":"seed_two","content":"dogs"})).await;
         let until = server.state.embed_backoff_until.lock().unwrap().expect("backoff set");
         assert!(until > std::time::Instant::now());
+        mem(&server, serde_json::json!({"action":"set","label":"seed_two","content":"dogs"})).await;
+        let until2 = server.state.embed_backoff_until.lock().unwrap().expect("backoff kept");
+        assert!(until2 > std::time::Instant::now());
     }
 
     #[tokio::test]
@@ -1415,6 +1416,44 @@ mod tests {
             !result.contains("Reflexion_001"),
             "Should not contain non-matching block"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_semantic_search_uses_embeddings_even_without_keyword_overlap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let server = make_server_with_embeddings(dir.path(), &fake_embedding_server());
+        mem(&server, serde_json::json!({"action":"set","label":"cat_notes","content":"cat info"})).await;
+        mem(&server, serde_json::json!({"action":"set","label":"dog_notes","content":"dog info"})).await;
+        let result = server
+            .handle_search(SearchParams {
+                query: Some("kitten".to_string()),
+                collection: Some("memory".to_string()),
+                mode: Some("semantic".to_string()),
+                limit: Some(5),
+                doc_id: None,
+                tags: None,
+                min_importance: None,
+                max_age_days: None,
+                decay_aware: None,
+                path_excludes: None,
+                project: None,
+                expand: None,
+            })
+            .await;
+        assert!(result.contains("cat_notes"), "got: {result}");
+        assert!(
+            result.find("cat_notes").unwrap() < result.find("dog_notes").unwrap_or(usize::MAX),
+            "semantic match should rank first: {result}"
+        );
+        let store = server.state.memory_store.lock().await;
+        let model = server.state.config.embedding_model.clone();
+        for label in ["cat_notes", "dog_notes"] {
+            let block = store.get_block(label).unwrap().unwrap();
+            assert!(
+                store.cached_embeddings(&model, &[block]).contains_key(label),
+                "missing cached embedding for {label}"
+            );
+        }
     }
 
     // -- System index path traversal protection --
