@@ -116,10 +116,12 @@ fn handle_status(
             }
         }));
     } else {
-        let lines = [format!("Cache dir: {}", cache_dir.display()),
+        let lines = [
+            format!("Cache dir: {}", cache_dir.display()),
             format!("Memory blocks (active): {}", stats.active),
             format!("Memory blocks (total): {}", stats.total),
-            format!("Project: {}", project.unwrap_or("(all)"))];
+            format!("Project: {}", project.unwrap_or("(all)")),
+        ];
         formatter::print_text(&lines.join("\n"));
     }
     Ok(())

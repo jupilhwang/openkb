@@ -57,7 +57,10 @@ fn auth(req: reqwest::RequestBuilder, key: Option<String>) -> reqwest::RequestBu
 }
 
 async fn probe_embedding(config: &Config, client: &reqwest::Client) -> ServiceProbe {
-    let url = format!("{}/embeddings", config.embedding_base_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/embeddings",
+        config.embedding_base_url.trim_end_matches('/')
+    );
     let start = Instant::now();
     let body = json!({"model": config.embedding_model, "input": ["ping"]});
     let key = resolve_api_key(&config.embedding_base_url);
@@ -167,7 +170,10 @@ async fn probe_rerank(config: &Config, client: &reqwest::Client) -> ServiceProbe
 }
 
 async fn probe_query_expansion(config: &Config, client: &reqwest::Client) -> ServiceProbe {
-    let url = format!("{}/models", config.query_expansion_base_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/models",
+        config.query_expansion_base_url.trim_end_matches('/')
+    );
     let start = Instant::now();
     let key = resolve_api_key(&config.query_expansion_base_url);
     let resp = auth(client.get(&url), key).send().await;
@@ -188,7 +194,10 @@ async fn probe_query_expansion(config: &Config, client: &reqwest::Client) -> Ser
                 let detail = if loaded {
                     format!("model loaded ({} models available)", models.len())
                 } else {
-                    format!("configured model not loaded ({} models available)", models.len())
+                    format!(
+                        "configured model not loaded ({} models available)",
+                        models.len()
+                    )
                 };
                 ServiceProbe {
                     name: "query_expansion".to_string(),
@@ -313,9 +322,15 @@ pub async fn execute(json_output: bool) -> anyhow::Result<()> {
     } else {
         let mut lines = vec![
             format!("Cache dir: {}", report.cache_dir),
-            format!("Index DB: {} (documents={}, embeddings={})", report.db_path, report.documents_indexed, report.embeddings_cached),
+            format!(
+                "Index DB: {} (documents={}, embeddings={})",
+                report.db_path, report.documents_indexed, report.embeddings_cached
+            ),
             format!("VFS root: {}", report.vfs_root),
-            format!("Memory blocks: active={}, total={}", report.memory_active, report.memory_total),
+            format!(
+                "Memory blocks: active={}, total={}",
+                report.memory_active, report.memory_total
+            ),
             format!("Verifications due: {}", report.verifications_due.len()),
         ];
         for v in &report.verifications_due {

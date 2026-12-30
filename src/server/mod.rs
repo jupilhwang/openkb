@@ -121,7 +121,7 @@ impl McpServer {
 
     #[tool(
         name = "workspace",
-        description = "Virtual workspace operations: VFS (list, tree, read, write, glob, grep, find), resources (ingest, resources, watches, cancel_watch, refresh), skills (skills, skill, skill_search), peers (peers, peer_get, peer_set, peer_delete, peer_classify), and context metadata (context_add, context_list, context_remove)."
+        description = "Virtual workspace storage operations: VFS (list, tree, read, write, glob, grep, find), resources (resources, watches, cancel_watch), peers (peers, peer_get, peer_set, peer_delete, peer_classify), and context metadata (context_add, context_list, context_remove). Ingestion, refresh, and skill loading moved to harness-service."
     )]
     async fn workspace(&self, #[tool(aggr)] params: WorkspaceParams) -> String {
         self.handle_workspace(params).await
@@ -153,7 +153,7 @@ impl McpServer {
 
     #[tool(
         name = "openkb_add",
-        description = "Ingest a local file/directory, URL, crawled site (robots/sitemap/conditional fetch), feed/sitemap, or read-only sqlite:///postgres:// database into VFS and search index. Use when adding new knowledge sources. Do not use for reading existing content (use openkb_get) or deleting data. Example: {\"source\":\"https://example.com\",\"site\":true,\"depth\":2,\"max_pages\":20}."
+        description = "Retired in openkb: returns an error directing callers to harness-service POST /v1/collector/ingest."
     )]
     async fn openkb_add(&self, #[tool(aggr)] params: AgentAddParams) -> String {
         self.handle_agent_add(params).await

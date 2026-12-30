@@ -197,9 +197,8 @@ fn search_documents(config: &Config, args: &SearchArgs, json_output: bool) -> an
     }
     let by_id: std::collections::HashMap<&str, &Document> =
         docs.iter().map(|d| (d.id.as_str(), d)).collect();
-    let tree = crate::context_tree::ContextTree::new(
-        config.vfs_root.join(".meta").join("context.json"),
-    );
+    let tree =
+        crate::context_tree::ContextTree::new(config.vfs_root.join(".meta").join("context.json"));
     let results: Vec<(&Document, f64)> = ranked
         .iter()
         .filter_map(|r| by_id.get(r.id.as_str()).map(|d| (*d, r.score)))
@@ -453,5 +452,4 @@ mod tests {
         let out = snippet(&long, "없음");
         assert!(out.chars().count() <= SNIPPET_MAX_LEN / 3 + 1);
     }
-
 }

@@ -25,7 +25,7 @@ pub mod workspace_cmd;
     name = "openkb",
     version,
     about = "Memory and knowledge engine for AI coding assistants",
-    after_help = "COMMON AGENT WORKFLOWS:\n  openkb query 'question about docs or past decisions' --json\n  openkb get <uri-or-label> --lines 1:80 --json\n  openkb add <file|url|sqlite://path|postgres://url> [--site --depth 2]\n  openkb list resources --json\n  openkb memory recall --trigger session_start\n  openkb doctor --json\n  openkb serve --http --daemon --port 7777"
+    after_help = "COMMON AGENT WORKFLOWS:\n  openkb query 'question about docs or past decisions' --json\n  openkb get <uri-or-label> --lines 1:80 --json\n  # ingestion/skills: use harness-service /v1/collector/ingest\n  openkb list resources --json\n  openkb memory recall --trigger session_start\n  openkb doctor --json\n  openkb serve --http --daemon --port 7777"
 )]
 pub struct Cli {
     /// Output as JSON instead of text.
@@ -295,9 +295,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
-                memory_cmd::MemoryAction::Handoff {
-                    label, content, ..
-                } => {
+                memory_cmd::MemoryAction::Handoff { label, content, .. } => {
                     assert_eq!(label, "Handoff_dev_to_qa");
                     assert_eq!(content, "task done");
                 }
@@ -321,9 +319,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
-                memory_cmd::MemoryAction::Distill {
-                    label, content, ..
-                } => {
+                memory_cmd::MemoryAction::Distill { label, content, .. } => {
                     assert_eq!(label, "Analysis_arch");
                     assert_eq!(content, "findings");
                 }
@@ -451,13 +447,7 @@ mod tests {
     #[test]
     fn parse_memory_search() {
         let cli = parse(&[
-            "openkb",
-            "memory",
-            "search",
-            "--query",
-            "error",
-            "--limit",
-            "10",
+            "openkb", "memory", "search", "--query", "error", "--limit", "10",
         ])
         .unwrap();
         match cli.command {
@@ -488,14 +478,7 @@ mod tests {
 
     #[test]
     fn parse_system_onboarding() {
-        let cli = parse(&[
-            "openkb",
-            "system",
-            "onboarding",
-            "--project",
-            "myproj",
-        ])
-        .unwrap();
+        let cli = parse(&["openkb", "system", "onboarding", "--project", "myproj"]).unwrap();
         match cli.command {
             Commands::System(ref args) => match &args.action {
                 system_cmd::SystemAction::Onboarding { project } => {
