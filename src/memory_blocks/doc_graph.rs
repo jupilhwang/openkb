@@ -74,6 +74,23 @@ fn mention_tokens(content: &str) -> Vec<String> {
         .collect()
 }
 
+fn pending_target(raw: &str) -> Option<String> {
+    let mut target = raw.trim().trim_matches(|c| c == '<' || c == '>');
+    if let Some((before, _)) = target.split_once('#') {
+        target = before;
+    }
+    if target.is_empty()
+        || target.starts_with('#')
+        || target.contains("://")
+        || target.starts_with("mailto:")
+        || target.starts_with("tg:")
+    {
+        return None;
+    }
+    let normalized = normalize_path(target);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 fn resolve_doc_target(
     raw: &str,
     src_path: &str,
@@ -259,6 +276,8 @@ impl MemoryBlockStore {
             for target in markdown_targets(&doc.content) {
                 if let Some(dst) = resolve_doc_target(&target, &doc.path, &by_path, &by_name) {
                     add_edge(&doc.id, &dst, REL_LINKS_TO)?;
+                } else if let Some(dst) = pending_target(&target) {
+                    add_edge(&doc.id, &dst, "pending_reference")?;
                 }
             }
             // Wiki links: memory block first, then document title.
@@ -268,10 +287,15 @@ impl MemoryBlockStore {
                     continue;
                 }
                 let short = label.strip_prefix("Wiki/").unwrap_or(&label);
+                let mut found = false;
                 if let Some(ids) = by_name.get(&short.to_lowercase()) {
                     if ids.len() == 1 {
                         add_edge(&doc.id, &ids[0], "references")?;
+                        found = true;
                     }
+                }
+                if !found {
+                    add_edge(&doc.id, &label, "pending_reference")?;
                 }
             }
             // Mention tokens: memory labels and long document titles/paths.
@@ -338,7 +362,7 @@ mod tests {
         let readme = doc(
             "d1",
             "/docs/readme.md",
-            "See [guide](deployment_guide_v2.md) and [[deploy_guideline_v2]]",
+            "See [guide](deployment_guide_v2.md), [[deploy_guideline_v2]] and [future](future_note.md)",
         );
         let guide = doc("d2", "/docs/deployment_guide_v2.md", "guide body");
         s.sync_document_graph(&[readme, guide], true).unwrap();
@@ -352,6 +376,11 @@ mod tests {
             .iter()
             .any(|(l, _)| l == "d2"));
         assert!(s.get_related("d1").unwrap().iter().any(|r| r.label == "d2"));
+        assert!(s
+            .traverse("d1", 1, Some("pending_reference"))
+            .unwrap()
+            .iter()
+            .any(|(l, _)| l == "future_note.md"));
 
         let guide = doc("d2", "/docs/deployment_guide_v2.md", "guide body");
         s.sync_document_graph(&[guide], true).unwrap();

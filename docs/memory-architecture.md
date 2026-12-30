@@ -406,6 +406,7 @@ embed_backoff_secs = 30    # 실패·시간 초과 후 임베딩 서버를 건�
 - 자동 엣지 추출:
   - Markdown 링크(`](target)`) → 문서→문서 `links_to` (상대 경로/절대 경로/basename 해석)
   - Wiki 링크(`[[Page]]`) → 대상이 메모리 label이면 문서→메모리 `references`, 문서 title이면 문서→문서 `references`
+  - 해석되지 않는 로컬 Markdown/Wiki 링크는 `pending_reference` 엣지로 기록되어 vault lint에서 triage 대상이 됨
   - 문서 내용이 mention 규칙(whole-token, label weight ≥ 12)에 맞는 메모리 label/title을 언급하면 `mentions`
   - 메모리 내용이 문서 title/path를 언급하면 메모리→문서 `mentions`
 - 문서 id도 `get_related`, `backlink_count`, `traverse`에서 메모리 label과 동일하게 동작
