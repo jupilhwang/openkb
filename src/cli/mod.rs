@@ -295,7 +295,9 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
-                memory_cmd::MemoryAction::Handoff { label, content, .. } => {
+                memory_cmd::MemoryAction::Handoff {
+                    label, content, ..
+                } => {
                     assert_eq!(label, "Handoff_dev_to_qa");
                     assert_eq!(content, "task done");
                 }
@@ -319,7 +321,9 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Memory(ref args) => match &args.action {
-                memory_cmd::MemoryAction::Distill { label, content, .. } => {
+                memory_cmd::MemoryAction::Distill {
+                    label, content, ..
+                } => {
                     assert_eq!(label, "Analysis_arch");
                     assert_eq!(content, "findings");
                 }
@@ -447,7 +451,13 @@ mod tests {
     #[test]
     fn parse_memory_search() {
         let cli = parse(&[
-            "openkb", "memory", "search", "--query", "error", "--limit", "10",
+            "openkb",
+            "memory",
+            "search",
+            "--query",
+            "error",
+            "--limit",
+            "10",
         ])
         .unwrap();
         match cli.command {
@@ -478,7 +488,14 @@ mod tests {
 
     #[test]
     fn parse_system_onboarding() {
-        let cli = parse(&["openkb", "system", "onboarding", "--project", "myproj"]).unwrap();
+        let cli = parse(&[
+            "openkb",
+            "system",
+            "onboarding",
+            "--project",
+            "myproj",
+        ])
+        .unwrap();
         match cli.command {
             Commands::System(ref args) => match &args.action {
                 system_cmd::SystemAction::Onboarding { project } => {

@@ -43,8 +43,7 @@ pub enum DaemonAction {
 }
 
 pub fn plist_path(home: &Path) -> PathBuf {
-    home.join("Library/LaunchAgents")
-        .join(format!("{LAUNCHD_LABEL}.plist"))
+    home.join("Library/LaunchAgents").join(format!("{LAUNCHD_LABEL}.plist"))
 }
 
 fn xml_escape(input: &str) -> String {
@@ -229,8 +228,14 @@ pub fn execute(args: &DaemonArgs, json_output: bool) -> anyhow::Result<()> {
         DaemonAction::Install { port, no_start } => {
             let bin = find_bin(&home);
             let register = !*no_start && cfg!(target_os = "macos");
-            let actions =
-                install_launchd_agent(&home, &bin, *port, &config.cache_dir, false, register)?;
+            let actions = install_launchd_agent(
+                &home,
+                &bin,
+                *port,
+                &config.cache_dir,
+                false,
+                register,
+            )?;
             if json_output {
                 formatter::print_json(&json!({
                     "status": "ok",
@@ -350,12 +355,15 @@ mod tests {
     fn write_plist_is_idempotent_and_backs_up() {
         let home = tempfile::TempDir::new().unwrap();
         let cache = home.path().join(".cache/openkb");
-        let (path, actions) = write_plist(home.path(), "/bin/openkb", 7777, &cache, false).unwrap();
+        let (path, actions) =
+            write_plist(home.path(), "/bin/openkb", 7777, &cache, false).unwrap();
         assert!(path.exists());
         assert!(actions.iter().any(|a| a.starts_with("wrote")));
-        let (_, actions2) = write_plist(home.path(), "/bin/openkb", 7777, &cache, false).unwrap();
+        let (_, actions2) =
+            write_plist(home.path(), "/bin/openkb", 7777, &cache, false).unwrap();
         assert!(actions2.iter().any(|a| a.starts_with("unchanged")));
-        let (_, actions3) = write_plist(home.path(), "/opt/openkb", 7777, &cache, false).unwrap();
+        let (_, actions3) =
+            write_plist(home.path(), "/opt/openkb", 7777, &cache, false).unwrap();
         assert!(actions3.iter().any(|a| a.starts_with("backup")));
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("/opt/openkb"));
@@ -365,7 +373,8 @@ mod tests {
     fn dry_run_writes_nothing() {
         let home = tempfile::TempDir::new().unwrap();
         let cache = home.path().join(".cache/openkb");
-        let (path, actions) = write_plist(home.path(), "/bin/openkb", 7777, &cache, true).unwrap();
+        let (path, actions) =
+            write_plist(home.path(), "/bin/openkb", 7777, &cache, true).unwrap();
         assert!(!path.exists());
         assert!(actions.iter().any(|a| a.starts_with("would write")));
     }

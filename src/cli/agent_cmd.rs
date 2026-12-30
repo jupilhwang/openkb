@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use crate::cli::formatter;
 use crate::config::Config;
 use crate::server::{
-    boot_index_readonly, init_app_state, AgentGetParams, AgentListParams, AgentQueryParams,
-    AppState, McpServer,
+    boot_index_readonly, init_app_state, AgentGetParams, AgentListParams, AgentQueryParams, AppState,
+    McpServer,
 };
 
 #[derive(Args, Debug)]
@@ -80,11 +80,7 @@ async fn build_state(config: &Config, with_docs: bool) -> anyhow::Result<Arc<App
     Ok(state)
 }
 
-fn emit(
-    server_output: String,
-    json_output: bool,
-    text_formatter: fn(&Value) -> String,
-) -> anyhow::Result<()> {
+fn emit(server_output: String, json_output: bool, text_formatter: fn(&Value) -> String) -> anyhow::Result<()> {
     let value: Value = serde_json::from_str(&server_output)
         .unwrap_or_else(|_| json!({"status":"ok","result": server_output}));
     if json_output {
@@ -116,7 +112,10 @@ fn results_text(value: &Value) -> String {
 fn format_hit(index: usize, hit: &Value) -> String {
     let title = hit["title"].as_str().or(hit["id"].as_str()).unwrap_or("?");
     let score = hit["score"].as_f64().unwrap_or(0.0);
-    let loc = hit["uri"].as_str().or(hit["path"].as_str()).unwrap_or("");
+    let loc = hit["uri"]
+        .as_str()
+        .or(hit["path"].as_str())
+        .unwrap_or("");
     let mut lines = vec![format!("{index}. {title} ({score:.4}) {loc}")];
     if let Some(snippet) = hit["snippet"].as_str() {
         let short: String = snippet.chars().take(240).collect();
@@ -270,15 +269,7 @@ mod tests {
 
     #[test]
     fn parses_query_get_list() {
-        let cli = parse(&[
-            "openkb",
-            "query",
-            "hello",
-            "--no-expand",
-            "--top-k",
-            "3",
-            "--json",
-        ]);
+        let cli = parse(&["openkb", "query", "hello", "--no-expand", "--top-k", "3", "--json"]);
         assert!(cli.json);
         match cli.command {
             crate::cli::Commands::Query(ref a) => {
@@ -319,20 +310,19 @@ mod tests {
             query_weight: None,
             project: None,
         };
-        execute_query_with_config(&config, &query, true)
-            .await
-            .unwrap();
+        execute_query_with_config(&config, &query, true).await.unwrap();
         let conn = rusqlite::Connection::open(&config.db_path).unwrap();
         let stored: i64 = conn
             .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
             .unwrap_or(0);
-        assert_eq!(
-            stored, 0,
-            "CLI query must not write SEARCH_ROOT files into the shared index"
-        );
+        assert_eq!(stored, 0, "CLI query must not write SEARCH_ROOT files into the shared index");
 
         let get = GetArgs {
-            target: dir.path().join("notes.md").to_string_lossy().into_owned(),
+            target: dir
+                .path()
+                .join("notes.md")
+                .to_string_lossy()
+                .into_owned(),
             lines: Some("1:1".into()),
             chunk: None,
         };
@@ -343,8 +333,6 @@ mod tests {
             limit: 10,
             project: None,
         };
-        execute_list_with_config(&config, &list, true)
-            .await
-            .unwrap();
+        execute_list_with_config(&config, &list, true).await.unwrap();
     }
 }

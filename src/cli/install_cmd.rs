@@ -8,17 +8,20 @@ use serde_json::{json, Value};
 use crate::cli::daemon_cmd::install_launchd_agent;
 use crate::config::Config;
 
-const CLAUDE_SKILL_MD: &str = include_str!("../../integrations/claude/skills/openkb/SKILL.md");
-const CODEX_SKILL_MD: &str = include_str!("../../integrations/codex/skills/openkb/SKILL.md");
-const GEMINI_SKILL_MD: &str = include_str!("../../integrations/gemini/skills/openkb/SKILL.md");
-const OPENCODE_SKILL_MD: &str = include_str!("../../integrations/opencode/skills/openkb/SKILL.md");
+const CLAUDE_SKILL_MD: &str =
+    include_str!("../../integrations/claude/skills/openkb/SKILL.md");
+const CODEX_SKILL_MD: &str =
+    include_str!("../../integrations/codex/skills/openkb/SKILL.md");
+const GEMINI_SKILL_MD: &str =
+    include_str!("../../integrations/gemini/skills/openkb/SKILL.md");
+const OPENCODE_SKILL_MD: &str =
+    include_str!("../../integrations/opencode/skills/openkb/SKILL.md");
 const CLAUDE_MCP_SETUP_MD: &str =
     include_str!("../../integrations/claude/skills/openkb/mcp-setup.md");
 const OPENCODE_MCP_SETUP_MD: &str =
     include_str!("../../integrations/opencode/skills/openkb/mcp-setup.md");
 const CLAUDE_INSTRUCTIONS: &str = include_str!("../../integrations/claude/instructions/openkb.md");
-const CLAUDE_PLUGIN_JSON: &str =
-    include_str!("../../integrations/claude/.claude-plugin/plugin.json");
+const CLAUDE_PLUGIN_JSON: &str = include_str!("../../integrations/claude/.claude-plugin/plugin.json");
 const CLAUDE_CMD_SEARCH: &str = include_str!("../../integrations/claude/commands/openkb-search.md");
 const CLAUDE_CMD_RECALL: &str = include_str!("../../integrations/claude/commands/openkb-recall.md");
 const CLAUDE_CMD_SAVE: &str = include_str!("../../integrations/claude/commands/openkb-save.md");
@@ -34,10 +37,8 @@ const OPENCODE_PLUGIN_JS: &str = include_str!("../../integrations/opencode/plugi
 const CODEX_AGENTS_MD: &str = include_str!("../../integrations/codex/AGENTS.md");
 const GEMINI_MD: &str = include_str!("../../integrations/gemini/GEMINI.md");
 const GEMINI_EXT_JSON: &str = include_str!("../../integrations/gemini/gemini-extension.json");
-const GEMINI_CMD_SEARCH: &str =
-    include_str!("../../integrations/gemini/commands/openkb-search.toml");
-const GEMINI_CMD_RECALL: &str =
-    include_str!("../../integrations/gemini/commands/openkb-recall.toml");
+const GEMINI_CMD_SEARCH: &str = include_str!("../../integrations/gemini/commands/openkb-search.toml");
+const GEMINI_CMD_RECALL: &str = include_str!("../../integrations/gemini/commands/openkb-recall.toml");
 
 #[derive(Args, Debug)]
 #[command(
@@ -204,9 +205,7 @@ impl Installer {
                 }
             }
             groups.retain(|g| g["hooks"].as_array().map(|l| !l.is_empty()).unwrap_or(true));
-            groups.push(
-                json!({"hooks": [{"type": "command", "command": command, "timeout": timeout}]}),
-            );
+            groups.push(json!({"hooks": [{"type": "command", "command": command, "timeout": timeout}]}));
         }
         if value == before {
             self.actions.push(format!("unchanged {}", path.display()));
@@ -238,7 +237,9 @@ impl Installer {
                 .ok_or_else(|| anyhow::anyhow!("opencode.json has malformed mcp section"))?
                 + idx
                 + 1;
-            let entry = format!("\n    \"openkb\": {object},");
+            let entry = format!(
+                "\n    \"openkb\": {object},"
+            );
             let mut out = String::with_capacity(existing.len() + entry.len());
             out.push_str(&existing[..brace]);
             out.push_str(&entry);
@@ -247,7 +248,9 @@ impl Installer {
         } else {
             let trimmed = existing.trim_end();
             let without_brace = trimmed.strip_suffix('}').unwrap_or(trimmed);
-            format!("{without_brace},\n  \"mcp\": {{\n    \"openkb\": {object}\n  }}\n}}\n")
+            format!(
+                "{without_brace},\n  \"mcp\": {{\n    \"openkb\": {object}\n  }}\n}}\n"
+            )
         };
         self.write_file(path, &content, false)
     }
@@ -301,35 +304,15 @@ impl Installer {
             false,
         )?;
         let plugin = base.join("plugins/openkb");
-        self.write_file(
-            &plugin.join(".claude-plugin/plugin.json"),
-            CLAUDE_PLUGIN_JSON,
-            false,
-        )?;
+        self.write_file(&plugin.join(".claude-plugin/plugin.json"), CLAUDE_PLUGIN_JSON, false)?;
         let mcp_json = serde_json::to_string_pretty(&json!({
             "mcpServers": {"openkb": {"type": "http", "url": self.mcp_url}}
         }))? + "\n";
         self.write_file(&plugin.join(".mcp.json"), &mcp_json, false)?;
-        self.write_file(
-            &plugin.join("skills/openkb/SKILL.md"),
-            CLAUDE_SKILL_MD,
-            false,
-        )?;
-        self.write_file(
-            &plugin.join("commands/openkb-search.md"),
-            CLAUDE_CMD_SEARCH,
-            false,
-        )?;
-        self.write_file(
-            &plugin.join("commands/openkb-recall.md"),
-            CLAUDE_CMD_RECALL,
-            false,
-        )?;
-        self.write_file(
-            &plugin.join("commands/openkb-save.md"),
-            CLAUDE_CMD_SAVE,
-            false,
-        )?;
+        self.write_file(&plugin.join("skills/openkb/SKILL.md"), CLAUDE_SKILL_MD, false)?;
+        self.write_file(&plugin.join("commands/openkb-search.md"), CLAUDE_CMD_SEARCH, false)?;
+        self.write_file(&plugin.join("commands/openkb-recall.md"), CLAUDE_CMD_RECALL, false)?;
+        self.write_file(&plugin.join("commands/openkb-save.md"), CLAUDE_CMD_SAVE, false)?;
         self.merge_claude_hooks(&base.join("settings.json"))
     }
 
@@ -359,16 +342,8 @@ impl Installer {
         let _ = GEMINI_EXT_JSON;
         self.write_file(&ext.join("gemini-extension.json"), &ext_json, false)?;
         self.write_file(&ext.join("GEMINI.md"), GEMINI_MD, false)?;
-        self.write_file(
-            &ext.join("commands/openkb-search.toml"),
-            GEMINI_CMD_SEARCH,
-            false,
-        )?;
-        self.write_file(
-            &ext.join("commands/openkb-recall.toml"),
-            GEMINI_CMD_RECALL,
-            false,
-        )?;
+        self.write_file(&ext.join("commands/openkb-search.toml"), GEMINI_CMD_SEARCH, false)?;
+        self.write_file(&ext.join("commands/openkb-recall.toml"), GEMINI_CMD_RECALL, false)?;
         self.write_file(&ext.join("skills/openkb/SKILL.md"), GEMINI_SKILL_MD, false)?;
         Ok(())
     }
@@ -382,16 +357,9 @@ impl Installer {
             base.join("opencode.json")
         };
         self.upsert_opencode_remote(&config)?;
-        let plugin = OPENCODE_PLUGIN_JS.replace(
-            "__OPENKB_BIN__",
-            &self.bin.replace('\\', "\\\\").replace('"', "\\\""),
-        );
+        let plugin = OPENCODE_PLUGIN_JS.replace("__OPENKB_BIN__", &self.bin.replace('\\', "\\\\").replace('"', "\\\""));
         self.write_file(&base.join("plugins/openkb.js"), &plugin, false)?;
-        self.write_file(
-            &base.join("skills/openkb/SKILL.md"),
-            OPENCODE_SKILL_MD,
-            false,
-        )?;
+        self.write_file(&base.join("skills/openkb/SKILL.md"), OPENCODE_SKILL_MD, false)?;
         self.write_file(
             &base.join("skills/openkb/references/mcp-setup.md"),
             OPENCODE_MCP_SETUP_MD,
@@ -599,9 +567,7 @@ mod tests {
             claude_settings["mcpServers"]["openkb"]["url"],
             "http://127.0.0.1:7777/mcp"
         );
-        assert!(std::fs::read_to_string(&claude_md)
-            .unwrap()
-            .contains("<!-- openkb:start -->"));
+        assert!(std::fs::read_to_string(&claude_md).unwrap().contains("<!-- openkb:start -->"));
         assert!(home.path().join(".claude/skills/openkb/SKILL.md").exists());
         for (event, _) in CLAUDE_HOOK_EVENTS {
             assert_eq!(
@@ -611,14 +577,9 @@ mod tests {
             );
         }
         assert!(home.path().join(".claude/skills/openkb/SKILL.md").exists());
-        assert!(std::fs::read_dir(home.path().join(".claude"))
-            .unwrap()
-            .any(|e| {
-                e.unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains("CLAUDE.md.bak-openkb")
-            }));
+        assert!(std::fs::read_dir(home.path().join(".claude")).unwrap().any(|e| {
+            e.unwrap().file_name().to_string_lossy().contains("CLAUDE.md.bak-openkb")
+        }));
 
         let codex = std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
         assert!(codex.contains("[mcp_servers.openkb]"));
@@ -636,10 +597,7 @@ mod tests {
             "http://127.0.0.1:7777/mcp"
         );
         assert!(home.path().join(".gemini/GEMINI.md").exists());
-        assert!(home
-            .path()
-            .join(".gemini/extensions/openkb/gemini-extension.json")
-            .exists());
+        assert!(home.path().join(".gemini/extensions/openkb/gemini-extension.json").exists());
         assert!(home.path().join(".gemini/skills/openkb/SKILL.md").exists());
 
         let oc = std::fs::read_to_string(&opencode).unwrap();
@@ -648,13 +606,9 @@ mod tests {
         assert!(oc.contains("// keep comment"));
         assert!(oc.contains("\"type\": \"remote\""));
         assert!(oc.contains("\"url\": \"http://127.0.0.1:7777/mcp\""));
-        assert!(home
-            .path()
-            .join(".config/opencode/skills/openkb/SKILL.md")
-            .exists());
+        assert!(home.path().join(".config/opencode/skills/openkb/SKILL.md").exists());
         let plugin =
-            std::fs::read_to_string(home.path().join(".config/opencode/plugins/openkb.js"))
-                .unwrap();
+            std::fs::read_to_string(home.path().join(".config/opencode/plugins/openkb.js")).unwrap();
         assert!(plugin.contains("const OPENKB_BIN = \"/opt/test/bin/openkb\";"));
         assert!(!plugin.contains("__OPENKB_BIN__"));
 
@@ -699,19 +653,12 @@ mod tests {
                 .map(|h| h["command"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(
-            cmds("UserPromptSubmit"),
-            ["other-tool notify", "/opt/test/bin/openkb hook"]
-        );
+        assert_eq!(cmds("UserPromptSubmit"), ["other-tool notify", "/opt/test/bin/openkb hook"]);
         assert_eq!(cmds("SessionEnd"), ["/opt/test/bin/openkb hook"]);
         assert_eq!(v["hooks"]["SubagentStart"][0]["hooks"][0]["timeout"], 10);
 
         execute(&args(home.path(), "claude", false)).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&settings).unwrap(),
-            text,
-            "second run is a no-op"
-        );
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), text, "second run is a no-op");
     }
 
     #[test]
@@ -721,21 +668,14 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let json = "{\n  \"plugins\": [\"x\"]\n}\n";
         std::fs::write(base.join("opencode.json"), json).unwrap();
-        std::fs::write(
-            base.join("opencode.jsonc"),
-            "{\n  // mine\n  \"mcp\": {}\n}\n",
-        )
-        .unwrap();
+        std::fs::write(base.join("opencode.jsonc"), "{\n  // mine\n  \"mcp\": {}\n}\n").unwrap();
 
         execute(&args(home.path(), "opencode", false)).unwrap();
 
         let jsonc = std::fs::read_to_string(base.join("opencode.jsonc")).unwrap();
         assert!(jsonc.contains("\"openkb\": {"), "{jsonc}");
         assert!(jsonc.contains("// mine"));
-        assert_eq!(
-            std::fs::read_to_string(base.join("opencode.json")).unwrap(),
-            json
-        );
+        assert_eq!(std::fs::read_to_string(base.join("opencode.json")).unwrap(), json);
     }
 
     #[test]
@@ -762,8 +702,7 @@ mod tests {
     fn parses_install_command() {
         use crate::cli::Cli;
         use clap::Parser;
-        let cli =
-            Cli::try_parse_from(["openkb", "install", "--agent", "claude", "--dry-run"]).unwrap();
+        let cli = Cli::try_parse_from(["openkb", "install", "--agent", "claude", "--dry-run"]).unwrap();
         match cli.command {
             crate::cli::Commands::Install(ref a) => {
                 assert_eq!(a.agent, "claude");
@@ -789,10 +728,9 @@ mod tests {
         )
         .unwrap();
         execute(&args(home.path(), "claude,opencode", false)).unwrap();
-        let cj: Value = serde_json::from_str(
-            &std::fs::read_to_string(home.path().join(".claude.json")).unwrap(),
-        )
-        .unwrap();
+        let cj: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.path().join(".claude.json")).unwrap())
+                .unwrap();
         assert_eq!(cj["firstStartTime"], "2026-01-01");
         assert_eq!(cj["mcpServers"]["other"]["command"], "x");
         assert_eq!(cj["mcpServers"]["openkb"]["type"], "http");
@@ -802,4 +740,5 @@ mod tests {
         assert!(!oc_text.contains("\"type\": \"local\""));
         assert!(oc_text.contains("\"timeout\": 30000"));
     }
+
 }

@@ -9,7 +9,7 @@ use crate::cli::common;
 use crate::cli::formatter;
 use std::path::PathBuf;
 
-use crate::memory_blocks::improve::{improve, ImproveOptions};
+use crate::memory_blocks::improve::{ImproveOptions, improve};
 use crate::memory_blocks::{MemoryBlock, MemoryBlockStore};
 use crate::types::{CONSOLIDATION_DECAY_THRESHOLD, CONSOLIDATION_SIMILARITY_THRESHOLD};
 
@@ -34,14 +34,12 @@ pub fn handle_consolidate(store: &MemoryBlockStore, json_output: bool) -> anyhow
             }
         }));
     } else {
-        let lines = [
-            "Consolidation complete".to_string(),
+        let lines = ["Consolidation complete".to_string(),
             format!("Evaluated: {} blocks", result.total_evaluated),
             format!("Archived: {} blocks", result.archived_count),
             format!("Dedup archived: {} blocks", result.dedup_archived_count),
             format!("Merged: {} blocks", result.merge_count),
-            format!("Purged: {} blocks", result.purged_count),
-        ];
+            format!("Purged: {} blocks", result.purged_count)];
         formatter::print_text(&lines.join("\n"));
     }
     Ok(())
@@ -66,8 +64,7 @@ pub fn handle_stats(store: &MemoryBlockStore, json_output: bool) -> anyhow::Resu
             }
         }));
     } else {
-        let lines = [
-            format!("Total: {} blocks", stats.total),
+        let lines = [format!("Total: {} blocks", stats.total),
             format!("Active: {} blocks", stats.active),
             format!("Archived: {} blocks", stats.archived),
             format!("Avg importance: {:.2}", stats.avg_importance),
@@ -79,8 +76,7 @@ pub fn handle_stats(store: &MemoryBlockStore, json_output: bool) -> anyhow::Resu
             format!(
                 "Capacity bytes: {}/{}",
                 stats.capacity_bytes_used, stats.capacity_bytes_max
-            ),
-        ];
+            )];
         formatter::print_text(&lines.join("\n"));
     }
     Ok(())
@@ -368,10 +364,7 @@ pub fn handle_auto_promote(
                 result.promoted_count, result.total_candidates
             )];
             if !result.criteria_used.is_empty() {
-                lines.push(format!(
-                    "Criteria used: {}",
-                    result.criteria_used.join(", ")
-                ));
+                lines.push(format!("Criteria used: {}", result.criteria_used.join(", ")));
             }
             formatter::print_text(&lines.join("\n"));
         }
@@ -389,16 +382,12 @@ pub fn handle_improve(
     json_output: bool,
 ) -> anyhow::Result<()> {
     let default_home = std::env::var_os("HOME").map(PathBuf::from);
-    let rules_path = rules_file.map(PathBuf::from).or_else(|| {
-        default_home
-            .as_ref()
-            .map(|h| h.join(".agents").join("AGENTS.md"))
-    });
-    let skills_path = skills_dir.map(PathBuf::from).or_else(|| {
-        default_home
-            .as_ref()
-            .map(|h| h.join(".agents").join("skills"))
-    });
+    let rules_path = rules_file
+        .map(PathBuf::from)
+        .or_else(|| default_home.as_ref().map(|h| h.join(".agents").join("AGENTS.md")));
+    let skills_path = skills_dir
+        .map(PathBuf::from)
+        .or_else(|| default_home.as_ref().map(|h| h.join(".agents").join("skills")));
 
     let report = improve(
         store,
@@ -420,11 +409,7 @@ pub fn handle_improve(
         let mut lines = vec![format!(
             "Self-improve ({}{}): {} rule candidate(s), {} skill candidate(s)",
             if apply { "applied" } else { "dry-run" },
-            if report.rules_file_updated {
-                ", rules file updated"
-            } else {
-                ""
-            },
+            if report.rules_file_updated { ", rules file updated" } else { "" },
             report.rules.len(),
             report.skills.len()
         )];
@@ -551,7 +536,9 @@ mod tests {
             durability: "candidate".to_string(),
             importance: 0.85,
             frequency: 5,
-            created_at: Some((chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339()),
+            created_at: Some(
+                (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339(),
+            ),
             ..MemoryBlock::default()
         };
         store.set_block(&mut block).unwrap();
@@ -572,7 +559,9 @@ mod tests {
             durability: "candidate".to_string(),
             importance: 0.85,
             frequency: 5,
-            created_at: Some((chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339()),
+            created_at: Some(
+                (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339(),
+            ),
             ..MemoryBlock::default()
         };
         store.set_block(&mut block).unwrap();

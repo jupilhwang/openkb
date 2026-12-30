@@ -163,8 +163,15 @@ mod tests {
     fn parse_serve_http_daemon_port() {
         use crate::cli::Cli;
         use clap::Parser;
-        let cli = Cli::try_parse_from(["openkb", "serve", "--http", "--daemon", "--port", "8123"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "openkb",
+            "serve",
+            "--http",
+            "--daemon",
+            "--port",
+            "8123",
+        ])
+        .unwrap();
         match cli.command {
             crate::cli::Commands::Serve(ref a) => {
                 assert!(a.http);
