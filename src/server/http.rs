@@ -115,6 +115,10 @@ pub async fn serve_http_listener(
     }
     let server = McpServer::new(state);
     let sessions: Sessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let http_token = std::env::var("OPENKB_HTTP_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     eprintln!("[openkb] MCP HTTP server listening on http://127.0.0.1:{port}/mcp");
     loop {
         let (stream, _addr) = match listener.accept().await {
@@ -126,8 +130,9 @@ pub async fn serve_http_listener(
         };
         let server = server.clone();
         let sessions = sessions.clone();
+        let token = http_token.clone();
         tokio::spawn(async move {
-            handle_connection(stream, server, sessions).await;
+            handle_connection(stream, server, sessions, token).await;
         });
     }
 }
@@ -135,7 +140,12 @@ pub async fn serve_http_listener(
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 
-async fn handle_connection(mut stream: TcpStream, server: McpServer, sessions: Sessions) {
+async fn handle_connection(
+    mut stream: TcpStream,
+    server: McpServer,
+    sessions: Sessions,
+    token: Option<String>,
+) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -177,6 +187,16 @@ async fn handle_connection(mut stream: TcpStream, server: McpServer, sessions: S
             headers.insert(key, value);
         }
     }
+    if !request_authorized(&headers, token.as_deref()) {
+        let response = json_response(
+            401,
+            "Unauthorized",
+            &json!({"status":"error","error":"unauthorized"}).to_string(),
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        return;
+    }
     if content_length > MAX_BODY_BYTES {
         let response = json_response(
             413,
@@ -206,21 +226,19 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn cors_headers() -> Vec<(String, String)> {
-    vec![
-        ("Access-Control-Allow-Origin".to_string(), "*".to_string()),
-        (
-            "Access-Control-Allow-Headers".to_string(),
-            "content-type, authorization, accept, mcp-session-id, mcp-protocol-version".to_string(),
-        ),
-        (
-            "Access-Control-Allow-Methods".to_string(),
-            "GET, POST, DELETE, OPTIONS".to_string(),
-        ),
-        (
-            "Access-Control-Expose-Headers".to_string(),
-            "Mcp-Session-Id, MCP-Protocol-Version".to_string(),
-        ),
-    ]
+    // Local server does not enable cross-origin browser access by default.
+    Vec::new()
+}
+
+fn request_authorized(headers: &HashMap<String, String>, token: Option<&str>) -> bool {
+    let Some(expected) = token.filter(|t| !t.trim().is_empty()) else {
+        return true;
+    };
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let alt = headers.get("x-api-token").map(String::as_str);
+    bearer == Some(expected) || alt == Some(expected)
 }
 
 fn build_response(
@@ -1171,5 +1189,16 @@ mod tests {
         });
         let outcome = call_tool(&server, &req).await.unwrap();
         assert_eq!(outcome["isError"], true);
+    }
+
+    #[test]
+    fn bearer_token_auth_rejects_missing_and_accepts_matching() {
+        let mut headers = HashMap::new();
+        assert!(!request_authorized(&headers, Some("secret")));
+        headers.insert("authorization".into(), "Bearer wrong".into());
+        assert!(!request_authorized(&headers, Some("secret")));
+        headers.insert("authorization".into(), "Bearer secret".into());
+        assert!(request_authorized(&headers, Some("secret")));
+        assert!(request_authorized(&headers, None));
     }
 }

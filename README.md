@@ -53,6 +53,8 @@ Other env vars: `SEARCH_ROOT`, `SEARCH_DB` (default `~/.cache/openkb/index.sqlit
 
 The default integration is a single shared HTTP MCP daemon at `http://127.0.0.1:7777/mcp` (launchd `com.openkb.serve`, KeepAlive + RunAtLoad). All clients (opencode remote, Claude Code HTTP, Codex `--url`, Gemini `httpUrl`) connect to that one process, avoiding per-directory stdio servers and concurrent indexing/SQLite contention. stdio `openkb serve` remains as a fallback only.
 
+HTTP security: the daemon binds `127.0.0.1` only and does not emit wildcard CORS headers. Set `OPENKB_HTTP_TOKEN` to require `Authorization: Bearer <token>` (or `x-api-token`) on HTTP requests.
+
 Streamable HTTP compatibility: `POST /mcp` supports JSON-RPC single/batch requests and responses (`application/json` or `text/event-stream` per `Accept`), `Mcp-Session-Id` issuance/validation, `MCP-Protocol-Version` negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`), `GET /mcp` -> 405, `DELETE /mcp` session termination. `initialize`/`tools/list` respond immediately; indexing/embedding backfill runs only in a single background leader.
 
 ### MCP tools
