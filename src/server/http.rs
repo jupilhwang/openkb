@@ -348,6 +348,18 @@ async fn route(
             });
             json_response(200, "OK", &payload.to_string())
         }
+        ("POST", "/vfs/sync") => match crate::server::sync_vfs_bundle(server.state.clone()).await {
+            Ok(documents) => json_response(
+                200,
+                "OK",
+                &json!({"status": "ok", "documents": documents}).to_string(),
+            ),
+            Err(err) => json_response(
+                500,
+                "Internal Server Error",
+                &json!({"status": "error", "error": err.to_string()}).to_string(),
+            ),
+        },
         ("POST", "/search") => match serde_json::from_slice::<SearchParams>(body) {
             Ok(params) => {
                 let result = server.handle_search(params).await;

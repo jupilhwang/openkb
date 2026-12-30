@@ -34,7 +34,7 @@ pub use handlers::workspace::run_workspace as execute_workspace;
 pub use init::{
     background_backfill, boot_index, boot_index_readonly, delete_docs_from_db,
     fts_backfill_blocking, index_embeddings, init_app_state, load_docs_from_db, migrate_cache_dir,
-    open_doc_db, seed_default_blocks, sync_vfs_index, try_acquire_backfill_leader,
+    open_doc_db, seed_default_blocks, sync_vfs_bundle, sync_vfs_index, try_acquire_backfill_leader,
 };
 pub use params::{
     AgentAddParams, AgentGetParams, AgentListParams, AgentQueryParams, AgentSearchParams,

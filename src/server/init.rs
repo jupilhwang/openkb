@@ -470,6 +470,35 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
     Ok(docs.len())
 }
 
+/// Sync VFS resource documents into the database index and refresh the
+/// daemon's in-memory document map and BM25 index.
+pub async fn sync_vfs_bundle(state: Arc<AppState>) -> anyhow::Result<usize> {
+    let count = sync_vfs_index(&state.config).await?;
+    let docs = crate::indexer::index_vfs_resources(&state.config.vfs_root);
+    let resource_root = state.config.vfs_root.join("resources");
+    let keep: std::collections::HashSet<String> = docs.iter().map(|d| d.id.clone()).collect();
+    let mut doc_map = state.documents.lock().await;
+    let stale: Vec<String> = doc_map
+        .values()
+        .filter(|d| {
+            std::path::Path::new(&d.path).starts_with(&resource_root) && !keep.contains(&d.id)
+        })
+        .map(|d| d.id.clone())
+        .collect();
+    let mut bm25 = state.bm25_index.lock().await;
+    for id in stale {
+        doc_map.remove(&id);
+        bm25.remove_document(&id);
+    }
+    for doc in docs {
+        let tokens = crate::tokenizer::tokenize(&doc.content);
+        bm25.add_document(&doc.id, &tokens);
+        doc_map.insert(doc.id.clone(), doc);
+    }
+    state.bm25_ready.store(true, Ordering::Release);
+    Ok(count)
+}
+
 /// Embed indexed documents into the vector cache (best-effort; degrades gracefully).
 pub async fn index_embeddings(state: Arc<AppState>) {
     let Some(db) = state.doc_db.clone() else {
