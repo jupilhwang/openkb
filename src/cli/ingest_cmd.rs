@@ -3,19 +3,14 @@
 use std::path::PathBuf;
 
 use clap::Args;
-use serde_json::json;
 
-use crate::cli::common;
-use crate::cli::formatter;
 use crate::config::Config;
-use crate::resources::{self, IngestOptions, ResourceRecord, ResourceStore};
-use crate::vfs::VirtualFs;
 
 #[derive(Args, Debug)]
 #[command(
     alias = "ingest",
-    long_about = "Ingest local files/directories, URLs, crawled sites (robots.txt, sitemap, conditional fetch), sitemap/RSS/Atom feeds, or read-only sqlite:// / postgres:// databases into the openkb virtual filesystem and search index.",
-    after_help = "EXAMPLES:\n  openkb add notes.md --description 'project notes' --tags '[\"docs\"]'\n  openkb ingest --config sources.yaml\n  openkb add https://example.com --site --depth 2 --max-pages 20 --delay-ms 500\n  openkb add https://example.com/sitemap.xml --max-pages 50\n  openkb add --db-url sqlite:///tmp/app.db --table users\n  openkb add --url-env OPENKB_DB_URL --table orders --watch-interval 60"
+    long_about = "Retired: collector/ingestion moved to harness-service (/v1/collector/ingest).",
+    after_help = "Use harness-service for collector and loader operations."
 )]
 pub struct IngestArgs {
     /// Source path, URL, sqlite:// or postgres:// URL.
@@ -93,56 +88,6 @@ pub async fn execute_with_config(
     anyhow::bail!(
         "collector/loader moved to harness-service; call harness-service /v1/collector/ingest"
     )
-}
-
-fn build_jobs(args: &IngestArgs) -> anyhow::Result<Vec<(String, IngestOptions)>> {
-    let mut jobs = Vec::new();
-    if let Some(path) = &args.config {
-        let entries = resources::load_sources_file(path)
-            .map_err(|e| anyhow::anyhow!("failed to load sources config: {e}"))?;
-        for entry in entries {
-            jobs.push(entry.into_parts());
-        }
-    }
-    let tags = common::parse_tags(args.tags.as_deref())?.unwrap_or_default();
-    let mut sources: Vec<String> = Vec::new();
-    if let Some(s) = &args.source_pos {
-        if !s.trim().is_empty() {
-            sources.push(s.clone());
-        }
-    }
-    sources.extend(args.sources.iter().cloned());
-    if sources.is_empty()
-        && (args.db_url.is_some() || args.url_env.is_some() || args.connector.is_some())
-    {
-        sources.push(String::new());
-    }
-    let params = common::parse_connector_params(&args.options)?;
-    for source in sources {
-        jobs.push((
-            source,
-            IngestOptions {
-                to: args.to.clone(),
-                description: args.description.clone().unwrap_or_default(),
-                tags: tags.clone(),
-                site: args.site,
-                watch_interval: args.watch_interval.unwrap_or(0.0),
-                depth: args.depth,
-                max_pages: args.max_pages,
-                delay_ms: args.delay_ms,
-                same_prefix: args.same_prefix.clone(),
-                sitemap: args.sitemap,
-                query: args.query.clone(),
-                table: args.table.clone(),
-                url_env: args.url_env.clone(),
-                db_url: args.db_url.clone(),
-                exclude: args.exclude.clone(),
-                connector: args.connector.clone(),
-                params: params.clone(),
-            },
-        ));
-    }
-    Ok(jobs)
 }
 
 #[cfg(test)]
@@ -271,36 +216,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn connector_and_option_flags_build_jobs() {
-        let mut args = base_args();
-        args.source_pos = Some("upnote://General Space".into());
-        args.connector = Some("upnote".into());
-        args.options = vec!["bucket=my-bucket".into(), "recursive=true".into()];
-        let jobs = build_jobs(&args).unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].0, "upnote://General Space");
-        assert_eq!(jobs[0].1.connector.as_deref(), Some("upnote"));
-        assert_eq!(jobs[0].1.params["bucket"], serde_json::json!("my-bucket"));
-        assert_eq!(jobs[0].1.params["recursive"], serde_json::json!(true));
-    }
 
-    #[test]
-    fn connector_without_source_builds_empty_source_job() {
-        let mut args = base_args();
-        args.connector = Some("upnote".into());
-        let jobs = build_jobs(&args).unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].0, "");
-        assert_eq!(jobs[0].1.connector.as_deref(), Some("upnote"));
-    }
 
-    #[test]
-    fn invalid_option_reports_error() {
-        let mut args = base_args();
-        args.source_pos = Some("upnote://".into());
-        args.connector = Some("upnote".into());
-        args.options = vec!["missing-equals".into()];
-        assert!(build_jobs(&args).is_err());
-    }
+
 }

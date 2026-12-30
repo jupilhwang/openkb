@@ -56,8 +56,6 @@ pub mod ctx_meta;
 // G2: Virtual filesystem, resources, skills, and peers.
 pub mod vfs;
 pub mod resources;
-pub mod connectors;
-pub mod skills;
 pub mod peers;
 pub mod memory_search;
 pub mod query_expansion;

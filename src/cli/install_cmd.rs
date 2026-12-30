@@ -144,24 +144,6 @@ impl Installer {
         self.write_file(path, &content, false)
     }
 
-    fn append_block(&mut self, path: &Path, marker: &str, block: &str) -> anyhow::Result<()> {
-        let existing = std::fs::read_to_string(path).unwrap_or_default();
-        if existing.contains(marker) {
-            self.actions.push(format!("unchanged {}", path.display()));
-            return Ok(());
-        }
-        let mut content = existing;
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        if !content.is_empty() {
-            content.push('\n');
-        }
-        content.push_str(block.trim_end());
-        content.push('\n');
-        self.write_file(path, &content, false)
-    }
-
     fn merge_mcp_server_json(&mut self, path: &Path, entry: Value) -> anyhow::Result<()> {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
         let mut value: Value = if existing.trim().is_empty() {

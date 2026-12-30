@@ -1,10 +1,9 @@
-//! Workspace tool handlers: virtual filesystem, resources, skills, and peers.
+//! Workspace tool handlers: virtual filesystem, resource listings, peers, and context.
 
 use crate::config::Config;
 use crate::context_tree::ContextTree;
 use crate::peers::{self, PeerRecord, PeerStore};
-use crate::resources::{self, IngestOptions, ResourceStore};
-use crate::skills::SkillStore;
+use crate::resources::ResourceStore;
 use crate::vfs::VirtualFs;
 
 use super::super::format::status;
@@ -14,37 +13,7 @@ use super::super::McpServer;
 impl McpServer {
     /// Handle the workspace tool.
     pub async fn handle_workspace(&self, params: WorkspaceParams) -> String {
-        let result = run_workspace(&self.state.config, &params).await;
-        if matches!(params.action.as_str(), "ingest" | "refresh") && !result.starts_with('❌') {
-            self.reload_vfs_docs().await;
-        }
-        result
-    }
-
-    pub(crate) async fn reload_vfs_docs(&self) {
-        // sync_vfs_index has already updated the graph; only refresh in-memory search.
-        let docs = crate::indexer::index_vfs_resources(&self.state.config.vfs_root);
-        let keep: std::collections::HashSet<&str> = docs.iter().map(|d| d.id.as_str()).collect();
-        let resource_root = self.state.config.vfs_root.join("resources");
-        let mut doc_map = self.state.documents.lock().await;
-        let stale: Vec<String> = doc_map
-            .values()
-            .filter(|d| {
-                std::path::Path::new(&d.path).starts_with(&resource_root)
-                    && !keep.contains(d.id.as_str())
-            })
-            .map(|d| d.id.clone())
-            .collect();
-        let mut bm25 = self.state.bm25_index.lock().await;
-        for id in stale {
-            doc_map.remove(&id);
-            bm25.remove_document(&id);
-        }
-        for doc in &docs {
-            doc_map.insert(doc.id.clone(), doc.clone());
-            let tokens = crate::tokenizer::tokenize(&doc.content);
-            bm25.add_document(&doc.id, &tokens);
-        }
+        run_workspace(&self.state.config, &params).await
     }
 }
 
@@ -225,78 +194,6 @@ fn vfs_find(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
     }
 }
 
-pub(crate) async fn ingest_from_params(
-    config: &Config,
-    params: &WorkspaceParams,
-) -> Result<crate::resources::ResourceRecord, String> {
-    let vfs = VirtualFs::new(config.vfs_root.clone());
-    let store = ResourceStore::new(vfs.root());
-    let connector = params.connector.clone();
-    let params_map: std::collections::BTreeMap<String, serde_json::Value> = match &params.params {
-        Some(serde_json::Value::Object(map)) => {
-            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        }
-        Some(_) => return Err("'params' must be a JSON object".to_string()),
-        None => Default::default(),
-    };
-    let source = params
-        .source
-        .as_deref()
-        .or(params.path.as_deref())
-        .unwrap_or("");
-    if source.is_empty()
-        && params.db_url.is_none()
-        && params.url_env.is_none()
-        && connector.is_none()
-    {
-        return Err("'source' is required".to_string());
-    }
-    let opts = IngestOptions {
-        to: params.to.clone(),
-        description: params.description.clone().unwrap_or_default(),
-        tags: params.tags.clone().unwrap_or_default(),
-        site: params.site.unwrap_or(false),
-        watch_interval: params.watch_interval.unwrap_or(0.0),
-        depth: params.depth,
-        max_pages: params.max_pages,
-        delay_ms: params.delay_ms,
-        same_prefix: params.same_prefix.clone(),
-        sitemap: params.sitemap,
-        query: params.query.clone(),
-        table: params.table.clone(),
-        url_env: params.url_env.clone(),
-        db_url: params.db_url.clone(),
-        exclude: params.exclude.clone().unwrap_or_default(),
-        connector,
-        params: params_map,
-    };
-    let record = resources::ingest(&vfs, source, &opts)
-        .await
-        .map_err(|e| e.to_string())?;
-    store.upsert(record.clone()).map_err(|e| e.to_string())?;
-    Ok(record)
-}
-
-async fn workspace_ingest(
-    vfs: &VirtualFs,
-    store: &ResourceStore,
-    config: &Config,
-    params: &WorkspaceParams,
-) -> String {
-    let _ = (vfs, store);
-    match ingest_from_params(config, params).await {
-        Ok(record) => {
-            let _ = crate::server::sync_vfs_index(config).await;
-            status(
-                "✅",
-                "Ingested",
-                &format!("{} ({})", record.uri, record.kind),
-            )
-        }
-        Err(e) => status("❌", "Error", &e),
-    }
-}
-
 fn resources_list(store: &ResourceStore) -> String {
     match store.list() {
         Ok(records) if records.is_empty() => status("ℹ️", "No resources", "no resources ingested"),
@@ -329,77 +226,6 @@ fn cancel_watch(store: &ResourceStore, params: &WorkspaceParams) -> String {
     match store.cancel_watch(uri) {
         Ok(true) => status("✅", "Cancelled", &format!("watch removed for {uri}")),
         Ok(false) => status("ℹ️", "Not found", &format!("no active watch for {uri}")),
-        Err(e) => status("❌", "Error", &e.to_string()),
-    }
-}
-
-async fn refresh_due(vfs: &VirtualFs, store: &ResourceStore, config: &Config) -> String {
-    let now = chrono::Utc::now().timestamp();
-    match resources::refresh_due(vfs, store, now).await {
-        Ok(refreshed) if refreshed.is_empty() => {
-            status("ℹ️", "Nothing due", "no resources need refresh")
-        }
-        Ok(refreshed) => {
-            let _ = crate::server::sync_vfs_index(config).await;
-            let lines: Vec<String> = refreshed.iter().map(|r| r.uri.clone()).collect();
-            status("✅", "Refreshed", &lines.join("\n"))
-        }
-        Err(e) => status("❌", "Error", &e.to_string()),
-    }
-}
-
-fn skill_store(vfs: &VirtualFs) -> SkillStore {
-    let root = if let Ok(dir) = std::env::var("OPENKB_SKILLS_DIR") {
-        std::path::PathBuf::from(dir)
-    } else if let Ok(home) = std::env::var("HOME") {
-        std::path::PathBuf::from(home)
-            .join(".agents")
-            .join("skills")
-    } else {
-        vfs.root().join("skills")
-    };
-    SkillStore::new(root)
-}
-
-fn skills_list(vfs: &VirtualFs) -> String {
-    let skills = skill_store(vfs);
-    match skills.list() {
-        Ok(list) if list.is_empty() => status("ℹ️", "No skills", "no skills installed"),
-        Ok(list) => list
-            .iter()
-            .map(|s| format!("{}: {}", s.name, s.description))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Err(e) => status("❌", "Error", &e.to_string()),
-    }
-}
-
-fn skills_load(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
-    let name = match require(params.name.as_deref().or(params.query.as_deref()), "name") {
-        Ok(v) => v,
-        Err(e) => return status("❌", "Error", &e),
-    };
-    let skills = skill_store(vfs);
-    match skills.load(name) {
-        Ok(skill) => format!(
-            "# {}\n\n{}\n\n{}",
-            skill.name, skill.description, skill.content
-        ),
-        Err(e) => status("❌", "Error", &e.to_string()),
-    }
-}
-
-fn skills_search(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
-    let query = params.query.as_deref().unwrap_or("");
-    let limit = params.limit.unwrap_or(10);
-    let skills = skill_store(vfs);
-    match skills.search(query, limit) {
-        Ok(list) if list.is_empty() => status("ℹ️", "No matches", "no skills matched"),
-        Ok(list) => list
-            .iter()
-            .map(|s| format!("{}: {}", s.name, s.description))
-            .collect::<Vec<_>>()
-            .join("\n"),
         Err(e) => status("❌", "Error", &e.to_string()),
     }
 }

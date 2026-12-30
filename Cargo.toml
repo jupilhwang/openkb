@@ -32,13 +32,9 @@ clap = { version = "4", features = ["derive"] }
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yml = "0.0.12"
 
 # File watching
 notify = "7"
-
-# Unicode
-unicode-segmentation = "1.12"
 
 # Text similarity
 strsim = "0.11"
@@ -49,7 +45,6 @@ anyhow = "1"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = "0.3"
 
 # Home directory
 dirs = "6"
@@ -64,7 +59,6 @@ ulid = { version = "1", features = ["serde"] }
 
 # Unix syscalls (setrlimit, setsid, kill) — ctx_execute sandbox
 libc = "0.2"
-postgres = { version = "0.19.15", default-features = false, features = ["with-chrono-0_4"] }
 toml = "1"
 
 [dev-dependencies]

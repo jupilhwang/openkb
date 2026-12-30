@@ -10,7 +10,7 @@ use crate::vfs::VirtualFs;
 
 use super::super::params::{
     AgentAddParams, AgentGetParams, AgentListParams, AgentQueryParams, AgentSearchParams,
-    MemoryParams, WorkspaceParams,
+    MemoryParams,
 };
 use super::super::McpServer;
 use super::search::MemorySearchParams;

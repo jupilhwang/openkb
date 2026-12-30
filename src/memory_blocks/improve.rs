@@ -471,7 +471,6 @@ pub fn improve(store: &MemoryBlockStore, options: &ImproveOptions) -> Result<Imp
 mod tests {
     use super::*;
     use crate::memory_blocks::{trace::TRACE_TYPE, MemoryBlockStore};
-    use crate::skills::parse_skill_md;
 
     fn error_event(label: &str, fingerprint: &str, error: &str) -> MemoryBlock {
         MemoryBlock {
@@ -587,9 +586,8 @@ mod tests {
         // Skill is valid and a draft verification block exists.
         let skill_path = skills_dir.join(&report.skills[0].slug).join("SKILL.md");
         let skill_md = std::fs::read_to_string(&skill_path).unwrap();
-        let skill = parse_skill_md(&skill_md, &skill_path.to_string_lossy()).unwrap();
-        assert!(skill.name.starts_with("auto-"));
-        assert!(skill.content.contains("Run cargo test"));
+        assert!(skill_md.contains("name: auto-"));
+        assert!(skill_md.contains("Run cargo test"));
         let draft = store
             .get_block(&format!("SkillDraft_{}", report.skills[0].slug))
             .unwrap()
