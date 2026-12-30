@@ -130,6 +130,32 @@ pub fn handle_related(
     Ok(())
 }
 
+pub fn handle_traverse(
+    store: &MemoryBlockStore,
+    label: &str,
+    depth: u32,
+    relation: Option<&str>,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    let hits = store.traverse(label, depth, relation)?;
+    if json_output {
+        let items: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|(label, depth)| json!({"label": label, "depth": depth}))
+            .collect();
+        formatter::print_json(&json!({"status": "ok", "result": items}));
+    } else if hits.is_empty() {
+        formatter::print_text(&format!("No linked blocks from '{label}'"));
+    } else {
+        let lines: Vec<String> = hits
+            .iter()
+            .map(|(label, depth)| format!("  d{depth} {label}"))
+            .collect();
+        formatter::print_text(&lines.join("\n"));
+    }
+    Ok(())
+}
+
 pub fn handle_unarchive(
     store: &MemoryBlockStore,
     label: &str,

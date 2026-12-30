@@ -74,6 +74,9 @@ pub enum MemoryAction {
         /// Observed verification outcome (overrides pending status).
         #[arg(long)]
         outcome: Option<String>,
+        /// Related blocks as JSON array string, e.g. '[{"label":"x","relation":"evidenced_by"}]'.
+        #[arg(long)]
+        related_to: Option<String>,
     },
     /// Delete a memory block by label.
     Delete {
@@ -143,6 +146,9 @@ pub enum MemoryAction {
         /// Observed verification outcome (pass "" to clear).
         #[arg(long)]
         outcome: Option<String>,
+        /// Archive (true) or unarchive (false) the block.
+        #[arg(long)]
+        archived: Option<bool>,
     },
     /// Replace a substring in a memory block's content.
     Replace {
@@ -165,6 +171,18 @@ pub enum MemoryAction {
         /// Block label to find relations for.
         #[arg(long)]
         label: String,
+    },
+    /// Traverse outgoing graph edges from a block.
+    Traverse {
+        /// Starting block label.
+        #[arg(long)]
+        label: String,
+        /// Maximum traversal depth.
+        #[arg(long, default_value_t = 2)]
+        depth: u32,
+        /// Restrict traversal to one relation type.
+        #[arg(long)]
+        relation: Option<String>,
     },
     /// Unarchive a previously archived memory block.
     Unarchive {
@@ -272,6 +290,7 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             prediction,
             verify_by,
             outcome,
+            related_to,
         } => actions::handle_set(
             store,
             label,
@@ -286,6 +305,7 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             prediction.as_deref(),
             verify_by.as_deref(),
             outcome.as_deref(),
+            related_to.as_deref(),
             json_output,
         ),
         MemoryAction::Delete { label } => actions::handle_delete(store, label, json_output),
@@ -318,6 +338,7 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             prediction,
             verify_by,
             outcome,
+            archived,
             ..
         } => actions::handle_update(
             store,
@@ -328,6 +349,7 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             prediction.as_deref(),
             verify_by.as_deref(),
             outcome.as_deref(),
+            *archived,
             json_output,
         ),
         MemoryAction::Replace {
@@ -338,6 +360,11 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
         MemoryAction::Consolidate => actions::handle_consolidate(store, json_output),
         MemoryAction::Stats => actions::handle_stats(store, json_output),
         MemoryAction::Related { label } => actions::handle_related(store, label, json_output),
+        MemoryAction::Traverse {
+            label,
+            depth,
+            relation,
+        } => actions::handle_traverse(store, label, *depth, relation.as_deref(), json_output),
         MemoryAction::Unarchive { label } => actions::handle_unarchive(store, label, json_output),
         MemoryAction::Recall { trigger, project } => {
             actions::handle_recall(store, trigger, project.as_deref(), json_output)
@@ -402,6 +429,7 @@ mod tests {
                 prediction: None,
                 verify_by: None,
                 outcome: None,
+                related_to: None,
             },
         };
         execute_with_store(&store, &set_args, false).unwrap();

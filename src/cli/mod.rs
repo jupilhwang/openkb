@@ -140,6 +140,7 @@ mod tests {
                     prediction,
                     verify_by,
                     outcome,
+                    ..
                 } => {
                     assert_eq!(label, "test_block");
                     assert_eq!(content, "hello world");

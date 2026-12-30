@@ -67,9 +67,11 @@ pub fn handle_set(
     prediction: Option<&str>,
     verify_by: Option<&str>,
     outcome: Option<&str>,
+    related_to_raw: Option<&str>,
     json_output: bool,
 ) -> anyhow::Result<()> {
     let tags = common::parse_tags(tags_raw)?;
+    let related_to = common::parse_related_to(related_to_raw)?;
     let resolved_scope = match scope {
         Some("all") | None => "global",
         Some(s) => s,
@@ -102,6 +104,9 @@ pub fn handle_set(
     }
     if let Some(v) = outcome {
         block.outcome = Some(v.to_string());
+    }
+    if let Some(rels) = related_to {
+        block.related_to = rels;
     }
 
     let msg = match store.write_with_lexical_dedup(&block, crate::memory_blocks::DedupConfig::load().thresholds)? {
@@ -256,6 +261,7 @@ pub fn handle_update(
     prediction: Option<&str>,
     verify_by: Option<&str>,
     outcome: Option<&str>,
+    archived: Option<bool>,
     json_output: bool,
 ) -> anyhow::Result<()> {
     let tags = common::parse_tags(tags_raw)?;
@@ -293,6 +299,13 @@ pub fn handle_update(
             ..Default::default()
         };
         store.update_block(label, &updates)?;
+    }
+    match archived {
+        Some(true) => store.archive_block(label)?,
+        Some(false) => {
+            store.unarchive_block(label)?;
+        }
+        None => {}
     }
 
     let msg = format!("Updated: memory block '{label}'");
@@ -356,6 +369,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
         )
         .unwrap();
@@ -383,6 +397,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
         )
         .unwrap();
@@ -402,6 +417,7 @@ mod tests {
             None,
             None,
             Some("not json"),
+            None,
             None,
             None,
             None,
@@ -481,7 +497,7 @@ mod tests {
             })
             .unwrap();
 
-        handle_update(&store, "updatable", Some("appended"), None, None, None, None, None, false).unwrap();
+        handle_update(&store, "updatable", Some("appended"), None, None, None, None, None, None, false).unwrap();
         let block = store.get_block("updatable").unwrap().unwrap();
         assert!(block.content.contains("original"));
         assert!(block.content.contains("appended"));
@@ -491,7 +507,7 @@ mod tests {
     fn set_folds_a_duplicate_instead_of_creating_it() {
         let store = test_store();
         let set = |label: &str| {
-            handle_set(&store, label, "the same note text", None, None, None, None, None, None, None, None, None, None, true)
+            handle_set(&store, label, "the same note text", None, None, None, None, None, None, None, None, None, None, None, false)
                 .unwrap()
         };
         set("note_alpha_one");
