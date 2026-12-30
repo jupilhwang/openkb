@@ -395,28 +395,56 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
     };
     let keep: std::collections::HashSet<&str> = docs.iter().map(|d| d.id.as_str()).collect();
     let resource_root = config.vfs_root.join("resources");
-    let stale: Vec<String> = conn
-        .prepare("SELECT id, path FROM documents")
+    let existing: Vec<(String, String, i64, String)> = conn
+        .prepare("SELECT id, path, modified_at, content_type FROM documents")
         .and_then(|mut stmt| {
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })?;
             Ok(rows.filter_map(|r| r.ok()).collect())
         })
-        .map(|rows: Vec<(String, String)>| {
-            rows.into_iter()
-                .filter(|(id, path)| {
-                    std::path::Path::new(path).starts_with(&resource_root)
-                        && !keep.contains(id.as_str())
-                })
-                .map(|(id, _)| id)
-                .collect()
-        })
         .unwrap_or_default();
-    if let Err(e) = delete_docs_from_db(&conn, &config.embedding_model, &stale) {
-        eprintln!("[openkb] stale VFS document delete failed: {e}");
+    let metadata: std::collections::HashMap<String, (String, i64, String)> = existing
+        .iter()
+        .map(|(id, path, modified, content_type)| {
+            (id.clone(), (path.clone(), *modified, content_type.clone()))
+        })
+        .collect();
+    let stale: Vec<String> = existing
+        .into_iter()
+        .filter(|(id, path, _, _)| {
+            std::path::Path::new(path).starts_with(&resource_root) && !keep.contains(id.as_str())
+        })
+        .map(|(id, _, _, _)| id)
+        .collect();
+    let changed: Vec<crate::types::Document> = docs
+        .iter()
+        .filter(|doc| {
+            metadata
+                .get(&doc.id)
+                .map(|(path, modified, content_type)| {
+                    path != &doc.path
+                        || *modified != doc.modified_at
+                        || content_type != &doc.content_type
+                })
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    if stale.is_empty() && changed.is_empty() {
+        return Ok(docs.len());
     }
-    fts_backfill_blocking(&conn, &docs);
+    if !stale.is_empty() {
+        if let Err(e) = delete_docs_from_db(&conn, &config.embedding_model, &stale) {
+            eprintln!("[openkb] stale VFS document delete failed: {e}");
+        }
+    }
+    fts_backfill_blocking(&conn, &changed);
     if let Ok(store) =
         crate::memory_blocks::MemoryBlockStore::new(&config.cache_dir.join("memory.sqlite"))
     {
@@ -435,7 +463,7 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
     .with_api_key(key);
     let store = crate::vector_store::VectorStore::new(&config.embedding_model);
     let semantic = crate::semantic::SemanticSearch::new(client, store);
-    let pairs: Vec<(String, String)> = docs
+    let pairs: Vec<(String, String)> = changed
         .iter()
         .map(|d| (d.id.clone(), d.content.clone()))
         .collect();
