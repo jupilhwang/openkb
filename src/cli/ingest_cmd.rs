@@ -86,62 +86,13 @@ pub async fn execute(args: &IngestArgs, json_output: bool) -> anyhow::Result<()>
 }
 
 pub async fn execute_with_config(
-    config: &Config,
-    args: &IngestArgs,
-    json_output: bool,
+    _config: &Config,
+    _args: &IngestArgs,
+    _json_output: bool,
 ) -> anyhow::Result<()> {
-    let jobs = build_jobs(args)?;
-    if jobs.is_empty() {
-        anyhow::bail!("no sources provided (pass a source or --config sources.yaml)");
-    }
-    let vfs = VirtualFs::new(config.vfs_root.clone());
-    let store = ResourceStore::new(vfs.root());
-    let mut done: Vec<ResourceRecord> = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
-    for (source, opts) in jobs {
-        match resources::ingest(&vfs, &source, &opts).await {
-            Ok(record) => {
-                if let Err(e) = store.upsert(record.clone()) {
-                    failures.push(format!("{source}: {e}"));
-                    continue;
-                }
-                done.push(record);
-            }
-            Err(e) => failures.push(format!("{source}: {e}")),
-        }
-    }
-    let _ = crate::server::sync_vfs_index(config).await;
-    if json_output {
-        let items: Vec<serde_json::Value> = done
-            .iter()
-            .map(|r| {
-                json!({
-                    "uri": r.uri,
-                    "source": r.source,
-                    "kind": r.kind,
-                    "description": r.description,
-                    "tags": r.tags,
-                })
-            })
-            .collect();
-        formatter::print_json(&json!({
-            "status": if failures.is_empty() { "ok" } else { "partial" },
-            "result": items,
-            "errors": failures,
-        }));
-    } else {
-        for r in &done {
-            formatter::print_text(&format!("{} ({})", r.uri, r.kind));
-        }
-        for f in &failures {
-            eprintln!("error: {f}");
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!("{} source(s) failed to ingest", failures.len())
-    }
+    anyhow::bail!(
+        "collector/loader moved to harness-service; call harness-service /v1/collector/ingest"
+    )
 }
 
 fn build_jobs(args: &IngestArgs) -> anyhow::Result<Vec<(String, IngestOptions)>> {
@@ -254,13 +205,8 @@ mod tests {
         let mut args = base_args();
         args.source_pos = Some(src.to_string_lossy().into_owned());
         args.description = Some("local doc".into());
-        execute_with_config(&config, &args, true).await.unwrap();
-        assert!(dir.path().join("vfs/resources/doc.md").exists());
-        let conn = rusqlite::Connection::open(&config.db_path).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM documents", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
+        let err = execute_with_config(&config, &args, true).await.unwrap_err();
+        assert!(err.to_string().contains("harness-service"), "got: {err}");
     }
 
     #[tokio::test]
@@ -283,13 +229,8 @@ mod tests {
         .unwrap();
         let mut args = base_args();
         args.config = Some(cfg_path);
-        execute_with_config(&config, &args, true).await.unwrap();
-        let store = ResourceStore::new(&dir.path().join("vfs"));
-        assert_eq!(store.list().unwrap().len(), 2);
-        let content = std::fs::read_to_string(dir.path().join("vfs/resources/a.json")).unwrap();
-        assert!(content.contains("alice"), "got: {content}");
-        let csv = std::fs::read_to_string(dir.path().join("vfs/resources/b.csv")).unwrap();
-        assert!(csv.contains("| 1 | book |"), "got: {csv}");
+        let err = execute_with_config(&config, &args, true).await.unwrap_err();
+        assert!(err.to_string().contains("harness-service"), "got: {err}");
     }
 
     #[test]
@@ -321,7 +262,10 @@ mod tests {
         .unwrap();
         match cli.command {
             crate::cli::Commands::Add(ref a) => {
-                assert_eq!(a.exclude, vec!["trash".to_string(), ".DS_Store".to_string()]);
+                assert_eq!(
+                    a.exclude,
+                    vec!["trash".to_string(), ".DS_Store".to_string()]
+                );
             }
             other => panic!("expected Add, got {other:?}"),
         }

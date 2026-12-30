@@ -67,15 +67,15 @@ pub async fn run_workspace(config: &Config, params: &WorkspaceParams) -> String 
         "grep" => vfs_grep(&vfs, params),
         "find" => vfs_find(&vfs, params),
         // Resources
-        "ingest" => workspace_ingest(&vfs, &store, config, params).await,
+        "ingest" => retired_collector_surface("ingest"),
         "resources" => resources_list(&store),
         "watches" => watches_list(&store),
         "cancel_watch" => cancel_watch(&store, params),
-        "refresh" => refresh_due(&vfs, &store, config).await,
+        "refresh" => retired_collector_surface("refresh"),
         // Skills
-        "skills" => skills_list(&vfs),
-        "skill" => skills_load(&vfs, params),
-        "skill_search" => skills_search(&vfs, params),
+        "skills" => retired_collector_surface("skills"),
+        "skill" => retired_collector_surface("skill"),
+        "skill_search" => retired_collector_surface("skill_search"),
         // Peers
         "peers" => peers_list(&vfs),
         "peer_get" => peers_get(&vfs, params),
@@ -98,6 +98,16 @@ pub async fn run_workspace(config: &Config, params: &WorkspaceParams) -> String 
             ),
         ),
     }
+}
+
+fn retired_collector_surface(action: &str) -> String {
+    status(
+        "❌",
+        "Moved to harness-service",
+        &format!(
+            "'{action}' is handled by harness-service; openkb only stores, searches, and recalls"
+        ),
+    )
 }
 
 fn require<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, String> {
@@ -609,28 +619,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
-    async fn workspace_skills_list_and_load() {
+    async fn workspace_retires_collector_and_loader_surfaces() {
         let dir = tempfile::TempDir::new().unwrap();
         let server = server_with_root(dir.path());
-        let skill_dir = dir.path().join("vfs/skills/demo");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: demo\ndescription: demo skill\n---\n\n# Demo\nbody",
-        )
-        .unwrap();
-        let skills_root = dir.path().join("vfs/skills");
-        std::env::set_var("OPENKB_SKILLS_DIR", &skills_root);
-
-        let out = server.handle_workspace(params("skills")).await;
-        assert!(out.contains("demo: demo skill"), "got: {out}");
-
-        let mut load = params("skill");
-        load.name = Some("demo".to_string());
-        let out = server.handle_workspace(load).await;
-        assert!(out.contains("# Demo"), "got: {out}");
-        std::env::remove_var("OPENKB_SKILLS_DIR");
+        for action in ["ingest", "refresh", "skills", "skill", "skill_search"] {
+            let out = server.handle_workspace(params(action)).await;
+            assert!(out.contains("❌"), "{action}: {out}");
+            assert!(out.contains("harness-service"), "{action}: {out}");
+        }
     }
 
     #[tokio::test]
@@ -652,56 +648,6 @@ mod tests {
 
         let out = server.handle_workspace(params("peers")).await;
         assert!(out.contains("peer-1"), "got: {out}");
-    }
-
-    #[tokio::test]
-    async fn workspace_resources_ingest_local_and_list() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let server = server_with_root(dir.path());
-        let src = dir.path().join("source.txt");
-        std::fs::write(&src, "hello resource").unwrap();
-
-        let mut ingest = params("ingest");
-        ingest.source = Some(src.to_string_lossy().into_owned());
-        ingest.description = Some("local file".to_string());
-        let out = server.handle_workspace(ingest).await;
-        assert!(out.contains("✅"), "got: {out}");
-
-        let out = server.handle_workspace(params("resources")).await;
-        assert!(out.contains("local file"), "got: {out}");
-    }
-
-    #[tokio::test]
-    async fn workspace_ingest_external_plugin_with_params() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let server = server_with_root(dir.path());
-        let script = dir.path().join("plugin.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-input=$(cat)
-case "$input" in *'"bucket":"b1"'*) ;; *) echo "missing bucket" >&2; exit 9;; esac
-printf '%s\n' '{"type":"file","path":"hello.md","content":"hello plugin"}'
-"#,
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
-
-        let mut ingest = params("ingest");
-        ingest.connector = Some(script.to_string_lossy().into_owned());
-        ingest.params = Some(serde_json::json!({"bucket": "b1"}));
-        ingest.to = Some("resources/plug".to_string());
-        ingest.description = Some("plugin resource".to_string());
-        let out = server.handle_workspace(ingest).await;
-        assert!(out.contains("✅"), "got: {out}");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("vfs/resources/plug/hello.md")).unwrap(),
-            "hello plugin"
-        );
     }
 
     #[tokio::test]

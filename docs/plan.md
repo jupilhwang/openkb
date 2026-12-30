@@ -1,3 +1,7 @@
+# (Historical) Connector plan — moved to harness-service 2026-12-30
+
+> Collector/loader, connectors, resources ingestion, VFS management, and skills loader now live in harness-service (`src/collector.rs`, `src/connectors/`, `src/resources/`, `src/vfs/`, `src/skills.rs`, `src/registry.rs`). openkb retains storage/search/recall only. This document is kept as historical design.
+
 # Plan — Connector / plugin foundation
 
 Baseline revision: `2034bbd63f4441dafed1b0873c93f5ee1d85053a`

@@ -870,8 +870,8 @@ mod tests {
         std::fs::write(&src, "hello").unwrap();
         let payload = json!({"source": src.to_string_lossy(), "description": "note"}).to_string();
         let (status, body) = http_call(addr, "POST", "/resources/add", &payload).await;
-        assert_eq!(status, 200, "body: {body}");
-        assert!(body.contains("viking://resources/note.txt"), "body: {body}");
+        assert_eq!(status, 400, "body: {body}");
+        assert!(body.contains("harness-service"), "body: {body}");
     }
 
     #[tokio::test]
@@ -951,19 +951,7 @@ mod tests {
         let add = json!({"source": src.to_string_lossy(), "description": "rest doc"}).to_string();
         let (status, body) = http_call(addr, "POST", "/openkb/add", &add).await;
         assert_eq!(status, 200, "body: {body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
-        let uri = v["results"][0]["uri"].as_str().unwrap().to_string();
-        assert!(uri.contains("rest.md"), "uri: {uri}");
-
-        let get = json!({"target": uri, "lines": "1:1"}).to_string();
-        let (status, body) = http_call(addr, "POST", "/get", &get).await;
-        assert_eq!(status, 200, "body: {body}");
-        assert!(body.contains("rest added content"), "body: {body}");
-
-        let (status, body) =
-            http_call(addr, "POST", "/openkb/list", r#"{"kind":"resources"}"#).await;
-        assert_eq!(status, 200);
-        assert!(body.contains("rest.md"), "body: {body}");
+        assert!(body.contains("harness-service"), "body: {body}");
 
         let list = r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#;
         let (_, body) = http_call(addr, "POST", "/mcp", list).await;

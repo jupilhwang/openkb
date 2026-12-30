@@ -11,10 +11,8 @@ openkb doctor                       # check LLM services, index, cache, memory c
 openkb query "how does auth work"   # smart hybrid: expansion + BM25/vector + rerank
 openkb search "error pattern" --mode hybrid --json
 openkb get ~/Documents/guide.md --lines 1:80 --json
-openkb add https://example.com --site --depth 1 --max-pages 20
-openkb add --db-url sqlite:///tmp/app.db --table users
-openkb add upnote:// --to resources/upnote --watch-interval 60
-openkb add --connector s3 --option region=us-east-1 s3://bucket/prefix
+# Source ingestion/connectors moved to harness-service (/v1/collector/ingest).
+openkb search "example query"
 openkb list resources --json
 openkb serve --http --daemon --port 7777   # default: shared HTTP MCP daemon
 openkb daemon install               # install/load macOS launchd com.openkb.serve (KeepAlive)
@@ -66,11 +64,11 @@ The MCP server exposes both agent-facing tools and backward-compatible tools.
 | `openkb_search` | Question about docs, past decisions, preferences, error patterns | `query`, `collection` (documents/memory/all), `kind`, `tags`, `project`, `mode`, `top_k`, `expand` | `{"query":"login error","collection":"all","top_k":5}` |
 | `openkb_query` | Best-quality one-shot search (lex/vec/hyde expansion + RRF + rerank) | `query`, `collection`, `top_k`, `expand`, `query_weight` | `{"query":"how to deploy","expand":true,"top_k":5}` |
 | `openkb_get` | Read full content after search narrowed candidates | `target` (id, file path, `file://` URI, or memory label), `lines` `"A:B"`, `chunk` | `{"target":"~/Documents/guide.md","lines":"10:40"}` |
-| `openkb_add` | Ingest files, URLs, crawled sites, feeds, sqlite/postgres, UpNote, or connector plugins | `source`, `connector`, `params`, `to`, `description`, `tags`, `watch_interval`, `site`, `depth`, `max_pages`, `delay_ms`, `same_prefix`, `sitemap`, `query`, `table`, `url_env`, `db_url` | `{"source":"upnote://","connector":"upnote","to":"resources/upnote","watch_interval":60}` |
+| `openkb_add` | Retired: returns an error directing callers to harness-service `/v1/collector/ingest` | — | — |
 | `openkb_list` | Discover available resources/docs/memory | `kind` (resources/docs/memory/all), `limit`, `project`, `tags` | `{"kind":"resources","limit":20}` |
 | `openkb_memory` | Session recall, durable memory, distill, handoff | `action` (remember/set/recall/get/list/distill/handoff/...), `label`, `content`, `tags`, `trigger` | `{"action":"recall","trigger":"session_start"}` |
 
-Legacy tools remain: `search`, `memory`, `system`, `ctx_execute`, `ctx_fetch`, `workspace`. New tools return consistent JSON: `{"status":"ok","count":N,"results":[{"id","uri","path","title","snippet","score","metadata"}...]}` where `metadata` carries source, signals, context annotations, query variants, resource description/tags, and timestamps. The MCP `initialize` response includes usage instructions ("search/query → get → cite", recall/remember workflow).
+Legacy tools remain for storage/search/recall: `search`, `memory`, `system`, `ctx_execute`, `ctx_fetch`, `workspace`. `workspace` ingest/refresh/skills actions are retired and return a harness-service redirect error. New tools return consistent JSON: `{"status":"ok","count":N,"results":[{"id","uri","path","title","snippet","score","metadata"}...]}` where `metadata` carries source, signals, context annotations, query variants, resource description/tags, and timestamps. The MCP `initialize` response includes usage instructions ("search/query → get → cite", recall/remember workflow).
 
 ### CLI
 
@@ -81,12 +79,8 @@ openkb query "how to deploy" --top-k 5 --json
 openkb query "login bug" --no-expand
 openkb search "pattern" --collection memory --mode bm25
 openkb get ~/Documents/guide.md --lines 10:40 --chunk 0
-openkb add notes.md --description "notes" --tags '["docs"]'
-openkb add --config sources.yaml
-openkb add https://example.com/feed.xml --max-pages 20
-openkb add --url-env OPENKB_DB_URL --table orders --query "SELECT id, total FROM orders"
-openkb add upnote:// --to resources/upnote --watch-interval 60
-openkb add --connector myplugin --option bucket=notes source://value --to resources/notes
+openkb search "notes" --collection memory
+openkb memory recall --trigger before_task --project myproj
 openkb list memory --project myproj --json
 openkb memory set --label Prediction_x --content "claim" --prediction "latency drops" --verify-by 2026-01-02
 openkb memory update --label Prediction_x --outcome confirmed
@@ -115,7 +109,7 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 
 ## Resources: documents, crawling, and remote DBs
 
-`openkb add` (alias `openkb ingest`) and MCP `openkb_add` / `workspace` `ingest` support:
+`openkb add` (alias `openkb ingest`), MCP `openkb_add`, and `workspace` `ingest`/`refresh`/skills actions are retired in openkb: they return an error directing callers to harness-service (`/v1/collector/ingest`, `/v1/skills`). Historical connector design is in `docs/plan.md`; the implementation now lives in harness-service (`src/connectors`, `src/resources`, `src/vfs`, `src/skills`). Original openkb reference:
 
 - **Batch**: repeated sources on CLI or `--config sources.yaml` (`sources:` list with `source`, `description`, `tags`, `to`, `watch_interval`, crawl/DB options). Also URL lists and sitemap.xml / RSS / Atom feed URLs.
 - **File conversion**: markdown/text/code as-is; HTML → title/meta/canonical + body markdown (script/style/nav/footer removed); JSON → markdown tables/readable key lines; CSV → markdown tables.
@@ -133,7 +127,7 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 
 ## Architecture (Clean Architecture)
 
-`cli` → `server` (MCP stdio/HTTP, REST) → handlers/use-cases → domain modules (`memory_blocks`, `resources`, `connectors`, `vfs`, `skills`, `peers`, `semantic`, `hybrid`, `reranker`, `query_expansion`, `chunker`, `context_tree`, `memory_search`) → infrastructure (`rusqlite`, `reqwest`, `postgres`). Dependencies point inward only.
+`cli` → `server` (MCP stdio/HTTP, REST) → handlers/use-cases → domain modules (`memory_blocks`, `peers`, `semantic`, `hybrid`, `reranker`, `query_expansion`, `chunker`, `context_tree`, `memory_search`). Collector/loader (`resources`, `connectors`, `vfs`, `skills`) moved to harness-service; openkb keeps storage/search/recall and existing VFS data. → infrastructure (`rusqlite`, `reqwest`, `postgres`). Dependencies point inward only.
 
 ## Compared to OpenViking and QMD
 
@@ -142,8 +136,8 @@ Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost o
 | Hybrid retrieval | BM25 + FTS5 + vector + RRF + reranker + rank-aware blending | vector + keyword | BM25/vector + reranker + typed expansion |
 | Query expansion | lex/vec/hyde variants with weighted RRF (opt-in) | limited | yes |
 | Memory blocks | 2,383+ blocks, recall/distill/handoff, decay/consolidation | yes | session indexing |
-| VFS/resources | local files/dirs, URLs, website crawler (robots/sitemap/ETag), sqlite/postgres, UpNote, connector plugins | yes | local docs |
-| Skills/peers | VFS-backed SKILL.md + peer registry | yes | skills docs |
+| VFS/resources | legacy stored resources only (ingestion/connectors moved to harness-service) | read-only/legacy | local docs |
+| Skills/peers | loader retired to harness-service; peer registry remains | peers only | peers docs |
 | Transports | stdio MCP + HTTP MCP + REST + CLI | MCP via plugin proxy | stdio MCP + HTTP daemon |
 | Zero-config models | local omlx auto-discovery + graceful BM25 fallback | server deployment | local models |
 

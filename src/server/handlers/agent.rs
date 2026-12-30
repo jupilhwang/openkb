@@ -396,61 +396,8 @@ impl McpServer {
         best.map(|(_, v)| v).unwrap_or_else(|| json!({}))
     }
 
-    pub async fn handle_agent_add(&self, p: AgentAddParams) -> String {
-        let ws = WorkspaceParams {
-            action: "ingest".to_string(),
-            uri: None,
-            path: p.path.clone(),
-            content: None,
-            pattern: None,
-            query: p.query.clone(),
-            source: p.source.clone(),
-            to: p.to.clone(),
-            description: p.description.clone(),
-            tags: p.tags.clone(),
-            site: p.site,
-            watch_interval: p.watch_interval,
-            max_depth: None,
-            limit: None,
-            name: None,
-            peer_id: None,
-            namespace: None,
-            depth: p.depth,
-            max_pages: p.max_pages,
-            delay_ms: p.delay_ms,
-            same_prefix: p.same_prefix.clone(),
-            sitemap: p.sitemap,
-            table: p.table.clone(),
-            url_env: p.url_env.clone(),
-            db_url: p.db_url.clone(),
-            exclude: p.exclude.clone(),
-            connector: p.connector.clone(),
-            params: p.params.clone(),
-        };
-        match super::workspace::ingest_from_params(&self.state.config, &ws).await {
-            Ok(record) => {
-                let _ = crate::server::sync_vfs_index(&self.state.config).await;
-                self.reload_vfs_docs().await;
-                let hit = SearchHit {
-                    id: record.uri.clone(),
-                    uri: Some(record.uri.clone()),
-                    path: None,
-                    title: Some(record.kind.clone()),
-                    snippet: record.description.clone(),
-                    score: 0.0,
-                    metadata: json!({
-                        "source": "resource",
-                        "kind": record.kind,
-                        "source_uri": record.source,
-                        "description": record.description,
-                        "tags": record.tags,
-                        "watch_interval": record.watch_interval,
-                    }),
-                };
-                ok_json_single(&hit)
-            }
-            Err(e) => err_json(&e),
-        }
+    pub async fn handle_agent_add(&self, _p: AgentAddParams) -> String {
+        err_json("collector/loader moved to harness-service")
     }
 
     pub async fn handle_agent_list(&self, params: AgentListParams) -> String {
@@ -1123,39 +1070,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_add_ingests_file() {
-        let (dir, server) = test_server().await;
-        let src = dir.path().join("added.md");
-        std::fs::write(&src, "added content searchable").unwrap();
-        let out = server
-            .handle_agent_add(AgentAddParams {
-                source: Some(src.to_string_lossy().into_owned()),
-                path: None,
-                to: None,
-                description: Some("added doc".into()),
-                tags: Some(vec!["new".into()]),
-                watch_interval: None,
-                site: None,
-                depth: None,
-                max_pages: None,
-                delay_ms: None,
-                same_prefix: None,
-                sitemap: None,
-                query: None,
-                table: None,
-                url_env: None,
-                db_url: None,
-                exclude: None,
-                connector: None,
-                params: None,
-            })
-            .await;
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["status"], "ok");
-        assert!(v["results"][0]["uri"]
-            .as_str()
-            .unwrap()
-            .contains("added.md"));
+    async fn agent_add_is_retired_to_harness_service() {
+        let (_dir, server) = test_server().await;
+        let params: AgentAddParams =
+            serde_json::from_value(serde_json::json!({"source": "ignored"})).unwrap();
+        let out = server.handle_agent_add(params).await;
+        assert!(out.contains("\"status\":\"error\""), "got: {out}");
+        assert!(out.contains("harness-service"), "got: {out}");
     }
 
     #[test]
