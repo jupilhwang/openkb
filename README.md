@@ -96,6 +96,7 @@ openkb install --agent claude,codex,gemini,opencode
 Start `openkb serve --http --daemon --port 7777` (default port 7777, localhost only). JSON over POST unless noted:
 
 - `GET /health`
+- `POST /vfs/sync` — incrementally sync VFS resource documents into the document index and in-memory docs/BM25
 - `POST /mcp` — Streamable HTTP MCP (JSON-RPC 2.0: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`; batched; JSON or SSE)
 - `GET /mcp` — 405 Method Not Allowed (no server-initiated stream); `DELETE /mcp` — terminate `Mcp-Session-Id`
 - `POST /openkb/search`, `/openkb/query`, `/openkb/get`, `/openkb/add`, `/openkb/list`, `/openkb/memory`

@@ -885,6 +885,9 @@ mod tests {
         let (status, body) = http_call(addr, "GET", "/health", "").await;
         assert_eq!(status, 200);
         assert!(body.contains("\"service\":\"openkb\""), "body: {body}");
+        let (status, body) = http_call(addr, "POST", "/vfs/sync", "{}").await;
+        assert_eq!(status, 200, "sync body: {body}");
+        assert!(body.contains("\"documents\""), "sync body: {body}");
 
         let (status, body) = http_call(
             addr,
