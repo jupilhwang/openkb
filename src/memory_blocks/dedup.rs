@@ -53,8 +53,14 @@ pub enum WriteOutcome {
     Created,
     /// Label already existed; plain overwrite.
     Updated,
-    Merged { into: String, score: f64 },
-    Review { with: String, score: f64 },
+    Merged {
+        into: String,
+        score: f64,
+    },
+    Review {
+        with: String,
+        score: f64,
+    },
 }
 
 /// Name key for alias resolution: lowercase alphanumerics only.
@@ -82,9 +88,9 @@ pub fn merge_fits(target: &MemoryBlock, incoming: &MemoryBlock) -> bool {
         .content
         .split('\n')
         .filter(|l| !known.contains(l))
-        .map(|l| l.len() + 1)
+        .map(|l| l.chars().count() + 1)
         .sum();
-    target.content.len() + added <= target.limit.max(0) as usize
+    target.content.chars().count() + added <= target.limit.max(0) as usize
 }
 
 /// `[memory.dedup]` settings, validated once at startup.
@@ -119,7 +125,12 @@ impl DedupConfig {
 
     fn from_settings(s: &crate::config_file::Settings) -> Self {
         let d = &s.memory.dedup;
-        Self::new(d.merge_threshold, d.review_threshold, d.embed_timeout_secs, d.embed_backoff_secs)
+        Self::new(
+            d.merge_threshold,
+            d.review_threshold,
+            d.embed_timeout_secs,
+            d.embed_backoff_secs,
+        )
     }
 
     /// Defaults merged with the user's config file.
@@ -198,10 +209,20 @@ impl MemoryBlockStore {
             let alias = !key.is_empty() && canonical_key(label) == key && *label != block.label;
             // Only candidates that can change the outcome matter. Skip ones that
             // vanished while scores were being computed (no dangling edges).
-            if (score < th.review && !alias) || self.get_block(label)?.is_none() {
+            let candidate = self.get_block(label)?;
+            let stale = candidate.as_ref().is_none_or(|c| {
+                c.archived
+                    || c.project != block.project
+                    || effective_type(c) != effective_type(block)
+            });
+            if (score < th.review && !alias) || stale {
                 continue;
             }
-            if alias && alias_hit.map_or(true, |(s, l)| (score, std::cmp::Reverse(label)) > (s, std::cmp::Reverse(l))) {
+            if alias
+                && alias_hit.map_or(true, |(s, l)| {
+                    (score, std::cmp::Reverse(label)) > (s, std::cmp::Reverse(l))
+                })
+            {
                 alias_hit = Some((score, label));
             }
             if score < th.review {
@@ -279,11 +300,17 @@ impl MemoryBlockStore {
                 .cloned()
                 .collect();
             let mut scores = snapshot.clone();
+            scores.retain(|label, _| candidates.iter().any(|c| &c.label == label));
             scores.extend(lexical_scores(block, &unknown, th.review));
             self.write_deduped(block, &scores, th)
         })();
         match &result {
-            Ok(_) => self.conn.execute_batch("COMMIT")?,
+            Ok(_) => {
+                if let Err(e) = self.conn.execute_batch("COMMIT") {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(e.into());
+                }
+            }
             Err(_) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
             }
@@ -376,13 +403,15 @@ mod tests {
 
         let new = blk("fresh", "line one\nextra");
         assert_eq!(
-            s.write_deduped(&new, &scores(&[("existing", 0.5)]), TH).unwrap(),
+            s.write_deduped(&new, &scores(&[("existing", 0.5)]), TH)
+                .unwrap(),
             WriteOutcome::Created
         );
 
         let review = blk("maybe", "text");
         assert!(matches!(
-            s.write_deduped(&review, &scores(&[("existing", 0.9)]), TH).unwrap(),
+            s.write_deduped(&review, &scores(&[("existing", 0.9)]), TH)
+                .unwrap(),
             WriteOutcome::Review { .. }
         ));
         assert_eq!(
@@ -393,7 +422,8 @@ mod tests {
 
         let dup = blk("dup", "line one\nline three");
         assert!(matches!(
-            s.write_deduped(&dup, &scores(&[("existing", 0.97)]), TH).unwrap(),
+            s.write_deduped(&dup, &scores(&[("existing", 0.97)]), TH)
+                .unwrap(),
             WriteOutcome::Merged { .. }
         ));
         assert!(s.get_block("dup").unwrap().is_none());
@@ -407,13 +437,21 @@ mod tests {
         let s = MemoryBlockStore::in_memory().unwrap();
         s.set_block(&blk("Claude-Code", "uses hooks")).unwrap();
         let out = s
-            .write_deduped(&blk("claude_code", "uses hooks too"), &scores(&[("Claude-Code", 0.9)]), TH)
+            .write_deduped(
+                &blk("claude_code", "uses hooks too"),
+                &scores(&[("Claude-Code", 0.9)]),
+                TH,
+            )
             .unwrap();
         assert!(matches!(out, WriteOutcome::Merged { .. }), "{out:?}");
         // Different name at the same score only goes to review.
         s.set_block(&blk("Other", "uses hooks")).unwrap();
         let out = s
-            .write_deduped(&blk("Third", "uses hooks again"), &scores(&[("Other", 0.9)]), TH)
+            .write_deduped(
+                &blk("Third", "uses hooks again"),
+                &scores(&[("Other", 0.9)]),
+                TH,
+            )
             .unwrap();
         assert!(matches!(out, WriteOutcome::Review { .. }), "{out:?}");
     }
@@ -425,12 +463,14 @@ mod tests {
         ro.read_only = true;
         s.set_block(&ro).unwrap();
         assert!(matches!(
-            s.write_deduped(&blk("n", "x"), &scores(&[("locked", 0.99)]), TH).unwrap(),
+            s.write_deduped(&blk("n", "x"), &scores(&[("locked", 0.99)]), TH)
+                .unwrap(),
             WriteOutcome::Review { .. }
         ));
         s.set_block(&blk("u", "old")).unwrap();
         assert_eq!(
-            s.write_deduped(&blk("u", "new"), &scores(&[("locked", 0.99)]), TH).unwrap(),
+            s.write_deduped(&blk("u", "new"), &scores(&[("locked", 0.99)]), TH)
+                .unwrap(),
             WriteOutcome::Updated
         );
         assert_eq!(s.get_block("u").unwrap().unwrap().content, "new");
@@ -446,13 +486,15 @@ mod tests {
         let mut pinned = blk("n1", "line one\nmore");
         pinned.tags = vec!["pinned".into()];
         assert!(matches!(
-            s.write_deduped(&pinned, &scores(&[("existing", 0.97)]), TH).unwrap(),
+            s.write_deduped(&pinned, &scores(&[("existing", 0.97)]), TH)
+                .unwrap(),
             WriteOutcome::Review { .. }
         ));
 
         let big = blk("n2", "line one\na much longer new line that cannot fit");
         assert!(matches!(
-            s.write_deduped(&big, &scores(&[("existing", 0.97)]), TH).unwrap(),
+            s.write_deduped(&big, &scores(&[("existing", 0.97)]), TH)
+                .unwrap(),
             WriteOutcome::Review { .. }
         ));
         assert!(s.get_block("existing").unwrap().unwrap().content.len() <= 25);
@@ -478,7 +520,10 @@ mod tests {
         assert_eq!(labels, vec!["a".to_string()]);
         // Existing label = update, no candidates. Event types are skipped.
         assert!(s.dedup_candidates(&blk("a", "y")).unwrap().is_empty());
-        assert!(s.dedup_candidates(&blk("SessionSnapshot_2", "x")).unwrap().is_empty());
+        assert!(s
+            .dedup_candidates(&blk("SessionSnapshot_2", "x"))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -486,7 +531,11 @@ mod tests {
         let s = MemoryBlockStore::in_memory().unwrap();
         s.set_block(&blk("Claude-Code", "uses hooks")).unwrap();
         let out = s
-            .write_deduped(&blk("claude_code", "totally other text"), &scores(&[("Claude-Code", 0.2)]), TH)
+            .write_deduped(
+                &blk("claude_code", "totally other text"),
+                &scores(&[("Claude-Code", 0.2)]),
+                TH,
+            )
             .unwrap();
         assert!(matches!(out, WriteOutcome::Review { .. }), "{out:?}");
         assert!(s.get_block("claude_code").unwrap().is_some());
@@ -514,11 +563,32 @@ mod tests {
     #[test]
     fn config_never_lets_review_exceed_merge() {
         let c = DedupConfig::new(0.8, 0.9, 5, 30);
-        assert_eq!(c.thresholds, DedupThresholds { merge: 0.8, review: 0.8 });
+        assert_eq!(
+            c.thresholds,
+            DedupThresholds {
+                merge: 0.8,
+                review: 0.8
+            }
+        );
         let c = DedupConfig::new(2.0, -1.0, 5, 30);
-        assert_eq!(DedupConfig::new(0.9, 0.8, u64::MAX, u64::MAX).embed_timeout_secs, MAX_EMBED_SECS);
-        assert_eq!(c.thresholds, DedupThresholds { merge: 1.0, review: 0.0 });
-        assert_eq!(DedupConfig::defaults().thresholds, DedupThresholds { merge: 0.95, review: 0.75 });
+        assert_eq!(
+            DedupConfig::new(0.9, 0.8, u64::MAX, u64::MAX).embed_timeout_secs,
+            MAX_EMBED_SECS
+        );
+        assert_eq!(
+            c.thresholds,
+            DedupThresholds {
+                merge: 1.0,
+                review: 0.0
+            }
+        );
+        assert_eq!(
+            DedupConfig::defaults().thresholds,
+            DedupThresholds {
+                merge: 0.95,
+                review: 0.75
+            }
+        );
     }
 
     #[test]
@@ -545,7 +615,8 @@ mod tests {
     #[test]
     fn merge_keeps_incoming_links_and_tags() {
         let s = MemoryBlockStore::in_memory().unwrap();
-        s.set_block(&blk("deploy-notes", "AWS_PROFILE must be set")).unwrap();
+        s.set_block(&blk("deploy-notes", "AWS_PROFILE must be set"))
+            .unwrap();
         s.set_block(&blk("runbook", "unrelated")).unwrap();
         let mut dup = blk("deploy_notes_2", "AWS_PROFILE must be set");
         dup.tags = vec!["ops".into()];
@@ -560,7 +631,8 @@ mod tests {
     #[test]
     fn lexical_write_path_merges_duplicates() {
         let s = MemoryBlockStore::in_memory().unwrap();
-        s.set_block(&blk("note_alpha_one", "shared text here")).unwrap();
+        s.set_block(&blk("note_alpha_one", "shared text here"))
+            .unwrap();
         let out = s
             .write_with_lexical_dedup(&blk("note_alpha_two", "shared text here"), TH)
             .unwrap();

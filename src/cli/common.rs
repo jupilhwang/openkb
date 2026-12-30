@@ -28,7 +28,14 @@ pub fn init_memory_store() -> anyhow::Result<MemoryBlockStore> {
     let cache_dir = default_cache_dir();
     std::fs::create_dir_all(&cache_dir)?;
     let db_path = cache_dir.join("memory.sqlite");
-    Ok(MemoryBlockStore::new(&db_path)?)
+    let config = crate::config::Config::from_env();
+    let mut store = MemoryBlockStore::new(&db_path)?;
+    store.configure_limits(
+        config.memory_max_entries,
+        config.memory_max_bytes,
+        config.memory_purge_grace_days,
+    );
+    Ok(store)
 }
 
 /// Truncate text for display, returning "(empty)" for empty/blank input.

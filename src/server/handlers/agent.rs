@@ -8,13 +8,13 @@ use crate::memory_search::SearchMode;
 use crate::resources::ResourceStore;
 use crate::vfs::VirtualFs;
 
-use super::search::{memory_block_to_hit, SearchHit};
 use super::super::params::{
     AgentAddParams, AgentGetParams, AgentListParams, AgentQueryParams, AgentSearchParams,
     MemoryParams, WorkspaceParams,
 };
 use super::super::McpServer;
 use super::search::MemorySearchParams;
+use super::search::{memory_block_to_hit, SearchHit};
 
 impl McpServer {
     pub async fn handle_agent_search(&self, params: AgentSearchParams) -> String {
@@ -27,6 +27,9 @@ impl McpServer {
             .clone()
             .unwrap_or_else(|| "all".to_string())
             .to_lowercase();
+        if !matches!(collection.as_str(), "all" | "documents" | "memory") {
+            return err_json(&format!("invalid collection '{collection}'"));
+        }
         let mode_raw = params.mode.clone().unwrap_or_else(|| "hybrid".to_string());
         let mode = match SearchMode::parse(&mode_raw) {
             Some(m) => m,
@@ -34,6 +37,11 @@ impl McpServer {
         };
         let limit = params.top_k.or(params.limit).unwrap_or(5).clamp(1, 100) as usize;
         let expand = params.expand.unwrap_or(matches!(mode, SearchMode::Hybrid));
+        let collect_limit = if params.kind.is_some() || params.tags.is_some() {
+            (limit.saturating_mul(10)).clamp(50, 500)
+        } else {
+            limit
+        };
         let mut hits = Vec::new();
         let mut errors = Vec::new();
 
@@ -41,7 +49,7 @@ impl McpServer {
             match self
                 .collect_document_hits(
                     &query,
-                    limit,
+                    collect_limit,
                     params.path_excludes.as_deref(),
                     mode,
                     expand,
@@ -65,7 +73,10 @@ impl McpServer {
                 decay_aware: params.decay_aware.unwrap_or(false),
                 project: params.project.as_deref(),
             };
-            match self.collect_memory_hits(&query, limit, mode, &mp).await {
+            match self
+                .collect_memory_hits(&query, collect_limit, mode, &mp)
+                .await
+            {
                 Ok(h) => hits.extend(h),
                 Err(e) => errors.push(e),
             }
@@ -104,6 +115,9 @@ impl McpServer {
             .clone()
             .unwrap_or_else(|| "all".to_string())
             .to_lowercase();
+        if !matches!(collection.as_str(), "all" | "documents" | "memory") {
+            return err_json(&format!("invalid collection '{collection}'"));
+        }
         let limit = params.top_k.unwrap_or(5).clamp(1, 100) as usize;
         let expand = params.expand.unwrap_or(true);
         let weight = params.query_weight.unwrap_or(2.0).clamp(0.1, 10.0);
@@ -145,7 +159,14 @@ impl McpServer {
         self.annotate_resources(&mut hits).await;
         hit_sort(&mut hits);
         hits.truncate(limit);
-        let mut value = response_json(&hits, if errors.is_empty() { None } else { Some(errors.join("; ")) });
+        let mut value = response_json(
+            &hits,
+            if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("; "))
+            },
+        );
         value["query"] = json!(query);
         value["query_weight"] = json!(weight);
         value["expand"] = json!(expand);
@@ -153,10 +174,12 @@ impl McpServer {
     }
 
     pub async fn handle_agent_get(&self, params: AgentGetParams) -> String {
-        let explicit_label = params
-            .label
-            .clone()
-            .or_else(|| params.target.as_deref().and_then(|t| t.strip_prefix("memory://").map(String::from)));
+        let explicit_label = params.label.clone().or_else(|| {
+            params
+                .target
+                .as_deref()
+                .and_then(|t| t.strip_prefix("memory://").map(String::from))
+        });
         if let Some(label) = explicit_label {
             return self.agent_get_memory(&label).await;
         }
@@ -181,7 +204,10 @@ impl McpServer {
         if let Some(doc) = self.find_document_by_id(&target).await {
             return self.build_doc_get_json(&doc, lines, params.chunk).await;
         }
-        if let Some(result) = self.agent_get_path(&target, params.lines.as_deref(), lines, params.chunk).await {
+        if let Some(result) = self
+            .agent_get_path(&target, params.lines.as_deref(), lines, params.chunk)
+            .await
+        {
             return result;
         }
         let mem = self.agent_get_memory(&target).await;
@@ -210,9 +236,15 @@ impl McpServer {
 
     async fn find_document_by_path(&self, target: &str) -> Option<crate::types::Document> {
         let docs = self.state.documents.lock().await;
-        docs.values()
-            .find(|d| d.path == target || d.path.ends_with(target))
-            .cloned()
+        if let Some(exact) = docs.values().find(|d| d.path == target) {
+            return Some(exact.clone());
+        }
+        let mut matches = docs.values().filter(|d| d.path.ends_with(target));
+        let first = matches.next()?.clone();
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
     }
 
     async fn agent_get_path(
@@ -233,9 +265,8 @@ impl McpServer {
                 return None;
             };
             let meta = self.resource_metadata(&uri).await;
-            let title = heading_title(&content).unwrap_or_else(|| {
-                uri.rsplit('/').next().unwrap_or(&uri).to_string()
-            });
+            let title = heading_title(&content)
+                .unwrap_or_else(|| uri.rsplit('/').next().unwrap_or(&uri).to_string());
             return Some(build_get_json(
                 &uri,
                 Some(uri.clone()),
@@ -295,7 +326,9 @@ impl McpServer {
             "title": title,
         });
         if !doc.path.is_empty() {
-            if let Ok(rel) = std::path::Path::new(&doc.path).strip_prefix(&self.state.config.vfs_root) {
+            if let Ok(rel) =
+                std::path::Path::new(&doc.path).strip_prefix(&self.state.config.vfs_root)
+            {
                 let uri = format!("viking://{}", rel.to_string_lossy());
                 let resource = self.resource_metadata(&uri).await;
                 if let Some(obj) = resource.as_object() {
@@ -308,7 +341,11 @@ impl McpServer {
         build_get_json(
             &doc.id,
             None,
-            if doc.path.is_empty() { None } else { Some(doc.path.clone()) },
+            if doc.path.is_empty() {
+                None
+            } else {
+                Some(doc.path.clone())
+            },
             &title,
             &doc.content,
             meta,
@@ -422,6 +459,12 @@ impl McpServer {
             .or(params.collection)
             .unwrap_or_else(|| "resources".to_string())
             .to_lowercase();
+        if !matches!(
+            kind.as_str(),
+            "resources" | "docs" | "documents" | "memory" | "all"
+        ) {
+            return err_json(&format!("invalid kind '{kind}'"));
+        }
         let limit = params.limit.unwrap_or(20).clamp(1, 500) as usize;
         let mut hits: Vec<SearchHit> = Vec::new();
 
@@ -518,7 +561,8 @@ impl McpServer {
             let Some(path) = hit.path.as_deref() else {
                 continue;
             };
-            let Ok(rel) = std::path::Path::new(path).strip_prefix(&self.state.config.vfs_root) else {
+            let Ok(rel) = std::path::Path::new(path).strip_prefix(&self.state.config.vfs_root)
+            else {
                 continue;
             };
             let target_rel = rel.to_string_lossy().replace('\\', "/");
@@ -530,7 +574,11 @@ impl McpServer {
                     .unwrap_or(&record.uri)
                     .trim_matches('/');
                 if target_rel == rec_rel || target_rel.starts_with(&format!("{rec_rel}/")) {
-                    if best.as_ref().map(|(l, _)| rec_rel.len() > *l).unwrap_or(true) {
+                    if best
+                        .as_ref()
+                        .map(|(l, _)| rec_rel.len() > *l)
+                        .unwrap_or(true)
+                    {
                         best = Some((rec_rel.len(), record));
                     }
                 }
@@ -596,7 +644,12 @@ fn normalize_get_target_with_home(raw: &str, home: &std::path::Path) -> String {
     expand_tilde_with_home(trimmed, home)
 }
 
-fn ok_json(vfs_root: &std::path::Path, hits: &[SearchHit], warning: Option<String>, query: &str) -> String {
+fn ok_json(
+    vfs_root: &std::path::Path,
+    hits: &[SearchHit],
+    warning: Option<String>,
+    query: &str,
+) -> String {
     let mut value = response_json(hits, warning);
     value["query"] = json!(query);
     let _ = vfs_root;
@@ -624,14 +677,21 @@ fn err_json(message: &str) -> String {
 }
 
 fn hit_sort(hits: &mut [SearchHit]) {
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 }
 
 fn apply_kind_filter(hits: &mut Vec<SearchHit>, kind: &str) {
     let k = kind.to_lowercase();
     hits.retain(|h| {
         let src = h.metadata["source"].as_str().unwrap_or("").to_lowercase();
-        if src == k || src == format!("{k}s") || src == "document" && matches!(k.as_str(), "documents" | "doc") {
+        if src == k
+            || src == format!("{k}s")
+            || src == "document" && matches!(k.as_str(), "documents" | "doc")
+        {
             return true;
         }
         if let Some(mt) = h.metadata["memory_type"].as_str() {
@@ -733,7 +793,10 @@ fn build_get_json(
         if let Some(obj) = metadata.as_object_mut() {
             obj.insert("chunk_index".into(), json!(idx));
             obj.insert("chunk_count".into(), json!(chunks.len()));
-            let prev = chunks.get(idx.wrapping_sub(1)).filter(|_| idx > 0).map(|c| c.text.clone());
+            let prev = chunks
+                .get(idx.wrapping_sub(1))
+                .filter(|_| idx > 0)
+                .map(|c| c.text.clone());
             let next = chunks.get(idx + 1).map(|c| c.text.clone());
             obj.insert("chunk_context".into(), json!({"prev": prev, "next": next}));
         }
@@ -803,14 +866,16 @@ mod tests {
             })
             .unwrap();
         let conn = crate::server::open_doc_db(&config.db_path, &config.embedding_model).unwrap();
-        let server = McpServer::new(Arc::new(
-            AppState::new(config, store).with_doc_db(conn),
-        ));
+        let server = McpServer::new(Arc::new(AppState::new(config, store).with_doc_db(conn)));
         let docs = vec![
             Document {
                 id: "docs/a.md".into(),
                 content: "# Alpha\nline one\nline two hybrid search\nline three\nline four".into(),
-                path: dir.path().join("vfs/resources/docs/a.md").to_string_lossy().into_owned(),
+                path: dir
+                    .path()
+                    .join("vfs/resources/docs/a.md")
+                    .to_string_lossy()
+                    .into_owned(),
                 modified_at: 0,
                 indexed_at: 0,
                 freshness_bucket: String::new(),
@@ -860,8 +925,14 @@ mod tests {
                 state: None,
             })
             .unwrap();
-        server.state.indexing_complete.store(true, std::sync::atomic::Ordering::Relaxed);
-        server.state.bm25_ready.store(true, std::sync::atomic::Ordering::Relaxed);
+        server
+            .state
+            .indexing_complete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        server
+            .state
+            .bm25_ready
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         (dir, server)
     }
 
@@ -887,7 +958,11 @@ mod tests {
             .await;
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["status"], "ok");
-        assert!(v["results"].as_array().unwrap().iter().any(|r| r["id"] == "docs/a.md"));
+        assert!(v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "docs/a.md"));
         let r = v["results"]
             .as_array()
             .unwrap()
@@ -941,7 +1016,10 @@ mod tests {
             .await;
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["status"], "ok");
-        assert_eq!(v["results"][0]["snippet"], "line one\nline two hybrid search");
+        assert_eq!(
+            v["results"][0]["snippet"],
+            "line one\nline two hybrid search"
+        );
         assert_eq!(v["results"][0]["metadata"]["description"], "documentation");
         assert_eq!(v["results"][0]["metadata"]["tags"][0], "docs");
         assert_eq!(v["results"][0]["metadata"]["updated_at"], 123);
@@ -971,7 +1049,10 @@ mod tests {
             })
             .await;
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert!(v["results"][0]["snippet"].as_str().unwrap().contains("login retry"));
+        assert!(v["results"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("login retry"));
     }
 
     #[tokio::test]
@@ -1071,7 +1152,10 @@ mod tests {
             .await;
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["status"], "ok");
-        assert!(v["results"][0]["uri"].as_str().unwrap().contains("added.md"));
+        assert!(v["results"][0]["uri"]
+            .as_str()
+            .unwrap()
+            .contains("added.md"));
     }
 
     #[test]
@@ -1132,5 +1216,4 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["results"][0]["snippet"], "line one");
     }
-
 }

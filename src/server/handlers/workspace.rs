@@ -22,15 +22,24 @@ impl McpServer {
     }
 
     pub(crate) async fn reload_vfs_docs(&self) {
+        // sync_vfs_index has already updated the graph; only refresh in-memory search.
         let docs = crate::indexer::index_vfs_resources(&self.state.config.vfs_root);
-        {
-            let store = self.state.memory_store.lock().await;
-            if let Err(e) = store.sync_document_graph(&docs, false) {
-                eprintln!("[openkb] document graph sync failed: {e}");
-            }
-        }
+        let keep: std::collections::HashSet<&str> = docs.iter().map(|d| d.id.as_str()).collect();
+        let resource_root = self.state.config.vfs_root.join("resources");
         let mut doc_map = self.state.documents.lock().await;
+        let stale: Vec<String> = doc_map
+            .values()
+            .filter(|d| {
+                std::path::Path::new(&d.path).starts_with(&resource_root)
+                    && !keep.contains(d.id.as_str())
+            })
+            .map(|d| d.id.clone())
+            .collect();
         let mut bm25 = self.state.bm25_index.lock().await;
+        for id in stale {
+            doc_map.remove(&id);
+            bm25.remove_document(&id);
+        }
         for doc in &docs {
             doc_map.insert(doc.id.clone(), doc.clone());
             let tokens = crate::tokenizer::tokenize(&doc.content);
@@ -45,50 +54,50 @@ pub async fn run_workspace(config: &Config, params: &WorkspaceParams) -> String 
     let store = ResourceStore::new(vfs.root());
 
     match params.action.as_str() {
-            // Virtual filesystem
-            "list" => vfs_list(&vfs, params.uri.as_deref().unwrap_or("")),
-            "tree" => vfs_tree(
-                &vfs,
-                params.uri.as_deref().unwrap_or(""),
-                params.max_depth.unwrap_or(3),
-            ),
-            "read" => vfs_read(&vfs, params),
-            "write" => vfs_write(&vfs, params),
-            "glob" => vfs_glob(&vfs, params),
-            "grep" => vfs_grep(&vfs, params),
-            "find" => vfs_find(&vfs, params),
-            // Resources
-            "ingest" => workspace_ingest(&vfs, &store, config, params).await,
-            "resources" => resources_list(&store),
-            "watches" => watches_list(&store),
-            "cancel_watch" => cancel_watch(&store, params),
-            "refresh" => refresh_due(&vfs, &store, config).await,
-            // Skills
-            "skills" => skills_list(&vfs),
-            "skill" => skills_load(&vfs, params),
-            "skill_search" => skills_search(&vfs, params),
-            // Peers
-            "peers" => peers_list(&vfs),
-            "peer_get" => peers_get(&vfs, params),
-            "peer_set" => peers_set(&vfs, params),
-            "peer_delete" => peers_delete(&vfs, params),
-            "peer_classify" => peers_classify(params),
-            // Context metadata tree
-            "context_add" => context_add(&vfs, params),
-            "context_list" | "contexts" => context_list(&vfs),
-            "context_remove" => context_remove(&vfs, params),
-            other => status(
-                "❌",
-                "Error",
-                &format!(
-                    "invalid action: '{other}'. Use 'list', 'tree', 'read', 'write', \
+        // Virtual filesystem
+        "list" => vfs_list(&vfs, params.uri.as_deref().unwrap_or("")),
+        "tree" => vfs_tree(
+            &vfs,
+            params.uri.as_deref().unwrap_or(""),
+            params.max_depth.unwrap_or(3),
+        ),
+        "read" => vfs_read(&vfs, params),
+        "write" => vfs_write(&vfs, params),
+        "glob" => vfs_glob(&vfs, params),
+        "grep" => vfs_grep(&vfs, params),
+        "find" => vfs_find(&vfs, params),
+        // Resources
+        "ingest" => workspace_ingest(&vfs, &store, config, params).await,
+        "resources" => resources_list(&store),
+        "watches" => watches_list(&store),
+        "cancel_watch" => cancel_watch(&store, params),
+        "refresh" => refresh_due(&vfs, &store, config).await,
+        // Skills
+        "skills" => skills_list(&vfs),
+        "skill" => skills_load(&vfs, params),
+        "skill_search" => skills_search(&vfs, params),
+        // Peers
+        "peers" => peers_list(&vfs),
+        "peer_get" => peers_get(&vfs, params),
+        "peer_set" => peers_set(&vfs, params),
+        "peer_delete" => peers_delete(&vfs, params),
+        "peer_classify" => peers_classify(params),
+        // Context metadata tree
+        "context_add" => context_add(&vfs, params),
+        "context_list" | "contexts" => context_list(&vfs),
+        "context_remove" => context_remove(&vfs, params),
+        other => status(
+            "❌",
+            "Error",
+            &format!(
+                "invalid action: '{other}'. Use 'list', 'tree', 'read', 'write', \
                      'glob', 'grep', 'find', 'ingest', 'resources', 'watches', \
                      'cancel_watch', 'refresh', 'skills', 'skill', 'skill_search', \
                      'peers', 'peer_get', 'peer_set', 'peer_delete', 'peer_classify', \
                      'context_add', 'context_list', or 'context_remove'"
-                ),
             ),
-        }
+        ),
+    }
 }
 
 fn require<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, String> {
@@ -151,7 +160,11 @@ fn vfs_write(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
     };
     let content = params.content.as_deref().unwrap_or("");
     match vfs.write(uri, content) {
-        Ok(()) => status("✅", "Written", &format!("wrote {} bytes to {uri}", content.len())),
+        Ok(()) => status(
+            "✅",
+            "Written",
+            &format!("wrote {} bytes to {uri}", content.len()),
+        ),
         Err(e) => status("❌", "Error", &e.to_string()),
     }
 }
@@ -210,7 +223,9 @@ pub(crate) async fn ingest_from_params(
     let store = ResourceStore::new(vfs.root());
     let connector = params.connector.clone();
     let params_map: std::collections::BTreeMap<String, serde_json::Value> = match &params.params {
-        Some(serde_json::Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
         Some(_) => return Err("'params' must be a JSON object".to_string()),
         None => Default::default(),
     };
@@ -262,7 +277,11 @@ async fn workspace_ingest(
     match ingest_from_params(config, params).await {
         Ok(record) => {
             let _ = crate::server::sync_vfs_index(config).await;
-            status("✅", "Ingested", &format!("{} ({})", record.uri, record.kind))
+            status(
+                "✅",
+                "Ingested",
+                &format!("{} ({})", record.uri, record.kind),
+            )
         }
         Err(e) => status("❌", "Error", &e),
     }
@@ -323,7 +342,9 @@ fn skill_store(vfs: &VirtualFs) -> SkillStore {
     let root = if let Ok(dir) = std::env::var("OPENKB_SKILLS_DIR") {
         std::path::PathBuf::from(dir)
     } else if let Ok(home) = std::env::var("HOME") {
-        std::path::PathBuf::from(home).join(".agents").join("skills")
+        std::path::PathBuf::from(home)
+            .join(".agents")
+            .join("skills")
     } else {
         vfs.root().join("skills")
     };
@@ -390,7 +411,10 @@ fn peers_list(vfs: &VirtualFs) -> String {
 }
 
 fn peers_get(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
-    let peer_id = match require(params.peer_id.as_deref().or(params.name.as_deref()), "peer_id") {
+    let peer_id = match require(
+        params.peer_id.as_deref().or(params.name.as_deref()),
+        "peer_id",
+    ) {
         Ok(v) => v,
         Err(e) => return status("❌", "Error", &e),
     };
@@ -402,7 +426,10 @@ fn peers_get(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
 }
 
 fn peers_set(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
-    let peer_id = match require(params.peer_id.as_deref().or(params.name.as_deref()), "peer_id") {
+    let peer_id = match require(
+        params.peer_id.as_deref().or(params.name.as_deref()),
+        "peer_id",
+    ) {
         Ok(v) => v,
         Err(e) => return status("❌", "Error", &e),
     };
@@ -418,7 +445,10 @@ fn peers_set(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
 }
 
 fn peers_delete(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
-    let peer_id = match require(params.peer_id.as_deref().or(params.name.as_deref()), "peer_id") {
+    let peer_id = match require(
+        params.peer_id.as_deref().or(params.name.as_deref()),
+        "peer_id",
+    ) {
         Ok(v) => v,
         Err(e) => return status("❌", "Error", &e),
     };
@@ -452,10 +482,7 @@ fn context_tree(vfs: &VirtualFs) -> ContextTree {
 }
 
 fn context_add(vfs: &VirtualFs, params: &WorkspaceParams) -> String {
-    let path = match require(
-        params.path.as_deref().or(params.uri.as_deref()),
-        "path",
-    ) {
+    let path = match require(params.path.as_deref().or(params.uri.as_deref()), "path") {
         Ok(v) => v,
         Err(e) => return status("❌", "Error", &e),
     };

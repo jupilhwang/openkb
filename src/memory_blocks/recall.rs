@@ -64,11 +64,16 @@ impl MemoryBlockStore {
                         r#"SELECT * FROM memory_blocks
                            WHERE label LIKE 'Wiki/%'
                              AND label != 'Wiki/Index'
+                             AND archived = 0
+                             AND (?1 IS NULL OR project = ?1 OR project IS NULL)
                            ORDER BY updated_at DESC
-                           LIMIT ?1"#,
+                           LIMIT ?2"#,
                     )?;
                     let mut wiki_pages: Vec<_> = stmt
-                        .query_map(params![RECALL_PER_SECTION_LIMIT as i64], row_to_block)?
+                        .query_map(
+                            params![project, RECALL_PER_SECTION_LIMIT as i64],
+                            row_to_block,
+                        )?
                         .filter_map(|r| r.ok())
                         .collect();
 

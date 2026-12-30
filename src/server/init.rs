@@ -76,7 +76,12 @@ pub fn init_app_state(config: Config) -> std::result::Result<Arc<AppState>, Open
 
     // Init memory store
     let memory_db = config.cache_dir.join("memory.sqlite");
-    let memory_store = MemoryBlockStore::new(&memory_db)?;
+    let mut memory_store = MemoryBlockStore::new(&memory_db)?;
+    memory_store.configure_limits(
+        config.memory_max_entries,
+        config.memory_max_bytes,
+        config.memory_purge_grace_days,
+    );
     seed_default_blocks(&memory_store);
 
     // Init event store
@@ -141,7 +146,21 @@ pub fn try_acquire_backfill_leader(cache_dir: &Path) -> Option<BackfillLeader> {
     }
 }
 
-fn fts_backfill_blocking(conn: &rusqlite::Connection, docs: &[crate::types::Document]) {
+pub fn delete_docs_from_db(
+    conn: &rusqlite::Connection,
+    embedding_model: &str,
+    doc_ids: &[String],
+) -> crate::error::Result<()> {
+    let fts = crate::fts5::FTS5Search::new("")?;
+    let vectors = crate::vector_store::VectorStore::new(embedding_model);
+    for id in doc_ids {
+        fts.delete(conn, id)?;
+        vectors.remove(conn, id)?;
+    }
+    Ok(())
+}
+
+pub fn fts_backfill_blocking(conn: &rusqlite::Connection, docs: &[crate::types::Document]) {
     let Ok(fts) = crate::fts5::FTS5Search::new("") else {
         return;
     };
@@ -180,14 +199,15 @@ fn fts_backfill_blocking(conn: &rusqlite::Connection, docs: &[crate::types::Docu
     }
 }
 
-async fn boot_index_core(state: Arc<AppState>, write_fts: bool) -> usize {
+async fn boot_index_core(state: Arc<AppState>, write_fts: bool, sync_graph: bool) -> usize {
     let search_root = state.config.search_root.clone();
     let vfs_root = state.config.vfs_root.clone();
     let db = state.doc_db.clone();
     let start = Instant::now();
     let search_root_display = search_root.display().to_string();
+    let embedding_model = state.config.embedding_model.clone();
 
-    let result = tokio::task::spawn_blocking(move || {
+    let result = match tokio::task::spawn_blocking(move || {
         let mut docs = crate::indexer::FileIndexer::new(search_root).index();
         for vfs_doc in crate::indexer::index_vfs_resources(&vfs_root) {
             if let Some(existing) = docs.iter_mut().find(|d| d.id == vfs_doc.id) {
@@ -199,6 +219,23 @@ async fn boot_index_core(state: Arc<AppState>, write_fts: bool) -> usize {
         if write_fts {
             if let Some(db) = db {
                 let conn = db.blocking_lock();
+                let keep: std::collections::HashSet<&str> =
+                    docs.iter().map(|d| d.id.as_str()).collect();
+                let stale: Vec<String> = conn
+                    .prepare("SELECT id FROM documents")
+                    .and_then(|mut stmt| {
+                        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                        Ok(rows.filter_map(|r| r.ok()).collect())
+                    })
+                    .map(|ids: Vec<String>| {
+                        ids.into_iter()
+                            .filter(|id| !keep.contains(id.as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Err(e) = delete_docs_from_db(&conn, &embedding_model, &stale) {
+                    eprintln!("[openkb] stale document delete failed: {e}");
+                }
                 fts_backfill_blocking(&conn, &docs);
             }
         }
@@ -212,23 +249,24 @@ async fn boot_index_core(state: Arc<AppState>, write_fts: bool) -> usize {
         (doc_map, bm25, docs.len(), docs)
     })
     .await
-    .unwrap_or_else(|_| {
-        (
-            HashMap::new(),
-            crate::bm25::BM25Search::new(),
-            0,
-            Vec::new(),
-        )
-    });
+    {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("[openkb] document indexing failed: {e}");
+            return 0;
+        }
+    };
 
     let (doc_map, bm25, doc_count, docs) = result;
-    if let Err(e) = state
-        .memory_store
-        .lock()
-        .await
-        .sync_document_graph(&docs, true)
-    {
-        eprintln!("[openkb] document graph sync failed: {e}");
+    if sync_graph {
+        if let Err(e) = state
+            .memory_store
+            .lock()
+            .await
+            .sync_document_graph(&docs, true)
+        {
+            eprintln!("[openkb] document graph sync failed: {e}");
+        }
     }
     *state.documents.lock().await = doc_map;
     *state.bm25_index.lock().await = bm25;
@@ -244,14 +282,15 @@ async fn boot_index_core(state: Arc<AppState>, write_fts: bool) -> usize {
 /// Perform boot-time document indexing and BM25 + FTS5 index construction.
 pub async fn boot_index(state: Arc<AppState>) {
     let leader = try_acquire_backfill_leader(&state.config.cache_dir);
-    boot_index_core(state, leader.is_some()).await;
+    let is_leader = leader.is_some();
+    boot_index_core(state, is_leader, is_leader).await;
 }
 
 /// Index documents in memory without writing the shared document DB.
 /// Short-lived CLI processes use this: their `SEARCH_ROOT` defaults to the
 /// shell cwd, which must not leak into the index the daemon serves.
 pub async fn boot_index_readonly(state: Arc<AppState>) {
-    boot_index_core(state, false).await;
+    boot_index_core(state, false, false).await;
 }
 
 /// Load indexed documents from the document DB into memory (shared daemon index).
@@ -336,15 +375,15 @@ pub async fn background_backfill(state: Arc<AppState>, prefer_db: bool) {
     if leader.is_some() {
         if prefer_db {
             if !load_docs_from_db(state.clone()).await {
-                boot_index_core(state.clone(), true).await;
+                boot_index_core(state.clone(), true, true).await;
             }
             let _ = sync_vfs_index(&state.config).await;
         } else {
-            boot_index_core(state.clone(), true).await;
+            boot_index_core(state.clone(), true, true).await;
         }
         index_embeddings(state).await;
     } else if !load_docs_from_db(state.clone()).await {
-        boot_index_core(state.clone(), false).await;
+        boot_index_core(state.clone(), false, false).await;
     }
 }
 
@@ -354,10 +393,36 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
     let Some(conn) = open_doc_db(&config.db_path, &config.embedding_model) else {
         return Ok(0);
     };
+    let keep: std::collections::HashSet<&str> = docs.iter().map(|d| d.id.as_str()).collect();
+    let resource_root = config.vfs_root.join("resources");
+    let stale: Vec<String> = conn
+        .prepare("SELECT id, path FROM documents")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
+        .map(|rows: Vec<(String, String)>| {
+            rows.into_iter()
+                .filter(|(id, path)| {
+                    std::path::Path::new(path).starts_with(&resource_root)
+                        && !keep.contains(id.as_str())
+                })
+                .map(|(id, _)| id)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Err(e) = delete_docs_from_db(&conn, &config.embedding_model, &stale) {
+        eprintln!("[openkb] stale VFS document delete failed: {e}");
+    }
     fts_backfill_blocking(&conn, &docs);
     if let Ok(store) =
         crate::memory_blocks::MemoryBlockStore::new(&config.cache_dir.join("memory.sqlite"))
     {
+        if let Err(e) = store.remove_document_graph_nodes(&stale) {
+            eprintln!("[openkb] stale VFS graph delete failed: {e}");
+        }
         if let Err(e) = store.sync_document_graph(&docs, false) {
             eprintln!("[openkb] document graph sync failed: {e}");
         }
@@ -421,11 +486,9 @@ pub async fn index_embeddings(state: Arc<AppState>) {
     }
     let model = state.config.embedding_model.clone();
     let key = crate::config::resolve_api_key(&state.config.embedding_base_url);
-    let client = crate::semantic::OllamaEmbeddingClient::new(
-        &state.config.embedding_base_url,
-        &model,
-    )
-    .with_api_key(key);
+    let client =
+        crate::semantic::OllamaEmbeddingClient::new(&state.config.embedding_base_url, &model)
+            .with_api_key(key);
     let store = crate::vector_store::VectorStore::new(&model);
     let semantic = crate::semantic::SemanticSearch::new(client, store);
     let pending = {
@@ -551,7 +614,10 @@ mod tests {
         // BM25 index should have documents
         let bm25 = state.bm25_index.lock().await;
         let results = bm25.search(&[String::from("hello")], 5);
-        assert!(!results.is_empty(), "BM25 should find 'hello' in indexed docs");
+        assert!(
+            !results.is_empty(),
+            "BM25 should find 'hello' in indexed docs"
+        );
     }
 
     #[tokio::test]
@@ -576,10 +642,15 @@ mod tests {
         let resource_dir = config.vfs_root.join("resources");
         std::fs::create_dir_all(&resource_dir).unwrap();
         std::fs::write(resource_dir.join("note.md"), "vfs unique_token here").unwrap();
-        let state = Arc::new(AppState::new(config, MemoryBlockStore::in_memory().unwrap()));
+        let state = Arc::new(AppState::new(
+            config,
+            MemoryBlockStore::in_memory().unwrap(),
+        ));
         boot_index(state.clone()).await;
         let docs = state.documents.lock().await;
-        assert!(docs.values().any(|d| d.content.contains("vfs unique_token")));
+        assert!(docs
+            .values()
+            .any(|d| d.content.contains("vfs unique_token")));
         let doc_id = docs
             .values()
             .find(|d| d.content.contains("vfs unique_token"))
@@ -587,7 +658,12 @@ mod tests {
             .id
             .clone();
         drop(docs);
-        assert!(state.memory_store.lock().await.doc_node_exists(&doc_id).unwrap());
+        assert!(state
+            .memory_store
+            .lock()
+            .await
+            .doc_node_exists(&doc_id)
+            .unwrap());
         let bm25 = state.bm25_index.lock().await;
         let results = bm25.search(&["unique_token".to_string()], 5);
         assert!(!results.is_empty());
@@ -620,7 +696,6 @@ mod tests {
         assert!(store.doc_node_exists(&doc_id).unwrap());
     }
 
-
     #[test]
     fn backfill_leader_is_exclusive() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -639,8 +714,15 @@ mod tests {
         let config = test_config(dir.path());
         let conn = open_doc_db(&config.db_path, &config.embedding_model).unwrap();
         let fts = crate::fts5::FTS5Search::new("").unwrap();
-        fts.upsert(&conn, "dbdoc", "database hydrated content", "/tmp/x.md", 0, "prose")
-            .unwrap();
+        fts.upsert(
+            &conn,
+            "dbdoc",
+            "database hydrated content",
+            "/tmp/x.md",
+            0,
+            "prose",
+        )
+        .unwrap();
         drop(conn);
         let state = Arc::new(
             AppState::new(config.clone(), MemoryBlockStore::in_memory().unwrap())
@@ -664,7 +746,11 @@ mod tests {
         let _leader = try_acquire_backfill_leader(&config.cache_dir).unwrap();
         background_backfill(state.clone(), false).await;
         assert!(state.indexing_complete.load(Ordering::Acquire));
-        assert!(state.documents.lock().await.values().any(|d| d.content.contains("hello")));
+        assert!(state
+            .documents
+            .lock()
+            .await
+            .values()
+            .any(|d| d.content.contains("hello")));
     }
-
 }

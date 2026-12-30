@@ -12,7 +12,9 @@ use chrono::Utc;
 use rusqlite::params;
 
 use crate::error::{OpenkbError, Result};
-use crate::types::{AUTO_PROMOTE_MIN_AGE_DAYS, AUTO_PROMOTE_MIN_FREQUENCY, AUTO_PROMOTE_MIN_IMPORTANCE};
+use crate::types::{
+    AUTO_PROMOTE_MIN_AGE_DAYS, AUTO_PROMOTE_MIN_FREQUENCY, AUTO_PROMOTE_MIN_IMPORTANCE,
+};
 
 use super::helpers::{extract_label_prefix, row_to_block, similarity_ratio_thresholded};
 use super::types::{ConsolidationResult, ListFilters, MemoryBlock};
@@ -110,8 +112,9 @@ impl MemoryBlockStore {
             ..Default::default()
         })?;
 
-        // Group by label prefix
-        let mut groups: HashMap<String, Vec<(f64, MemoryBlock)>> = HashMap::new();
+        // Match write-time dedup boundaries: never merge across projects or types.
+        let mut groups: HashMap<(String, Option<String>, String), Vec<(f64, MemoryBlock)>> =
+            HashMap::new();
         for block in active {
             // Traces are outcomes: merging a failure into a success would drop
             // one of them and leave non-JSON content that fails to parse.
@@ -120,7 +123,10 @@ impl MemoryBlockStore {
             }
             if let Some(prefix) = extract_label_prefix(&block.label) {
                 let score = self.retention_score(&block);
-                groups.entry(prefix).or_default().push((score, block));
+                groups
+                    .entry((prefix, block.project.clone(), block.memory_type.clone()))
+                    .or_default()
+                    .push((score, block));
             }
         }
 
@@ -150,12 +156,32 @@ impl MemoryBlockStore {
                     if self.is_protected(&members[j].1) {
                         continue;
                     }
-                    let ratio =
-                        similarity_ratio_thresholded(&members[i].1.content, &members[j].1.content, similarity_threshold);
+                    let ratio = similarity_ratio_thresholded(
+                        &members[i].1.content,
+                        &members[j].1.content,
+                        similarity_threshold,
+                    );
                     if ratio >= similarity_threshold {
                         if merge_content {
+                            let Some(survivor) = self.get_block(&members[i].1.label)? else {
+                                continue;
+                            };
+                            if !super::dedup::merge_fits(&survivor, &members[j].1) {
+                                continue;
+                            }
                             self.merge_into_survivor(&members[i].1.label, &members[j].1)?;
                             total_merged += 1;
+                        } else {
+                            let survivor_lines: HashSet<&str> =
+                                members[i].1.content.split('\n').collect();
+                            let has_unique = members[j]
+                                .1
+                                .content
+                                .split('\n')
+                                .any(|line| !survivor_lines.contains(line));
+                            if has_unique {
+                                continue;
+                            }
                         }
                         self.archive_block(&members[j].1.label)?;
                         archived_labels.insert(members[j].1.label.clone());
@@ -601,15 +627,27 @@ mod auto_promote_tests {
         assert_eq!(result.promoted_count, 2);
 
         assert_eq!(
-            store.get_block("good_candidate").unwrap().unwrap().durability,
+            store
+                .get_block("good_candidate")
+                .unwrap()
+                .unwrap()
+                .durability,
             "durable"
         );
         assert_eq!(
-            store.get_block("weak_candidate").unwrap().unwrap().durability,
+            store
+                .get_block("weak_candidate")
+                .unwrap()
+                .unwrap()
+                .durability,
             "candidate"
         );
         assert_eq!(
-            store.get_block("old_candidate").unwrap().unwrap().durability,
+            store
+                .get_block("old_candidate")
+                .unwrap()
+                .unwrap()
+                .durability,
             "durable"
         );
     }

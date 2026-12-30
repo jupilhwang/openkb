@@ -122,10 +122,13 @@ pub(super) async fn sync(
         "previous": previous,
     });
 
+    const PLUGIN_TIMEOUT_SECS: u64 = 120;
+    const PLUGIN_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
     let mut child = tokio::process::Command::new(&executable)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| {
             plugin_error(
@@ -144,10 +147,29 @@ pub(super) async fn sync(
         .map_err(|e| plugin_error(id, format!("failed to write request: {e}")))?;
     drop(stdin);
 
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| plugin_error(id, format!("failed to wait: {e}")))?;
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(PLUGIN_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return Err(plugin_error(id, format!("failed to wait: {e}"))),
+        Err(_) => {
+            return Err(plugin_error(
+                id,
+                format!("connector timed out after {PLUGIN_TIMEOUT_SECS}s"),
+            ))
+        }
+    };
+    if output.stdout.len() > PLUGIN_MAX_OUTPUT_BYTES
+        || output.stderr.len() > PLUGIN_MAX_OUTPUT_BYTES
+    {
+        return Err(plugin_error(
+            id,
+            "connector output exceeded the 16 MB limit".to_string(),
+        ));
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let excerpt: String = stderr.trim().chars().take(500).collect();

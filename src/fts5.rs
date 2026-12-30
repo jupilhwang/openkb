@@ -182,14 +182,28 @@ impl FTS5Search {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
+        self.search_filtered(conn, query, limit, None)
+    }
+
+    pub fn search_filtered(
+        &self,
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+        allowed: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<SearchResult>> {
         let query = query.trim();
         if query.is_empty() {
             return Ok(Vec::new());
         }
 
-        let fetch_limit = limit * 3;
-        let trigram_results = self.search_trigram(conn, query, fetch_limit);
-        let porter_results = self.search_porter(conn, query, fetch_limit);
+        let fetch_limit = if allowed.is_some() {
+            usize::MAX / 4
+        } else {
+            limit * 3
+        };
+        let trigram_results = self.search_trigram(conn, query, fetch_limit, allowed);
+        let porter_results = self.search_porter(conn, query, fetch_limit, allowed);
 
         let mut fused = Self::mini_rrf(&trigram_results, &porter_results);
         fused.truncate(limit);
@@ -203,7 +217,13 @@ impl FTS5Search {
 
     // -- Private search helpers -----------------------------------------------
 
-    fn search_trigram(&self, conn: &Connection, query: &str, limit: usize) -> Vec<SearchResult> {
+    fn search_trigram(
+        &self,
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+        allowed: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<SearchResult> {
         let escaped = query.replace('"', "\"\"");
         let match_query = format!("\"{}\"", escaped);
 
@@ -213,7 +233,7 @@ impl FTS5Search {
         );
 
         let result = conn.prepare(&sql).and_then(|mut stmt| {
-            let rows = stmt.query_map(rusqlite::params![match_query, limit as i64], |row| {
+            let rows = stmt.query_map(rusqlite::params![match_query, i64::MAX], |row| {
                 let id: String = row.get(0)?;
                 let rank: f64 = row.get(1)?;
                 Ok(SearchResult {
@@ -223,20 +243,37 @@ impl FTS5Search {
                     path: String::new(),
                 })
             })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
+            let mut out = Vec::new();
+            for row in rows {
+                let r = row?;
+                if allowed.is_some_and(|a| !a.contains(&r.id)) {
+                    continue;
+                }
+                out.push(r);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
         });
 
         result.unwrap_or_default()
     }
 
-    fn search_porter(&self, conn: &Connection, query: &str, limit: usize) -> Vec<SearchResult> {
+    fn search_porter(
+        &self,
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+        allowed: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<SearchResult> {
         let sql = format!(
             "SELECT doc_id, rank FROM {} WHERE {} MATCH ?1 ORDER BY rank LIMIT ?2",
             self.tbl_porter, self.tbl_porter
         );
 
         let result = conn.prepare(&sql).and_then(|mut stmt| {
-            let rows = stmt.query_map(rusqlite::params![query, limit as i64], |row| {
+            let rows = stmt.query_map(rusqlite::params![query, i64::MAX], |row| {
                 let id: String = row.get(0)?;
                 let rank: f64 = row.get(1)?;
                 Ok(SearchResult {
@@ -246,7 +283,18 @@ impl FTS5Search {
                     path: String::new(),
                 })
             })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
+            let mut out = Vec::new();
+            for row in rows {
+                let r = row?;
+                if allowed.is_some_and(|a| !a.contains(&r.id)) {
+                    continue;
+                }
+                out.push(r);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
         });
 
         result.unwrap_or_default()

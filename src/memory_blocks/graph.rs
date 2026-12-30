@@ -83,7 +83,10 @@ fn is_label_char(c: char) -> bool {
 /// Labels are matched by weight, not bytes: a non-ASCII character counts 2, so a
 /// 6-syllable Korean label qualifies like a 12-character ASCII one.
 fn label_weight(label: &str) -> usize {
-    label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+    label
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum()
 }
 
 /// True when `label` occurs in `content` as a whole token. Both arguments must
@@ -96,7 +99,11 @@ pub(crate) fn mentions_label(content: &str, label: &str) -> bool {
         let (b, a) = (before.chars().next_back(), after.chars().next());
         // A dot joins when a label character is on its far side: `v1.2`, not `v1. Next`.
         let glued_before = b.is_some_and(is_label_char)
-            || (b == Some('.') && before[..before.len() - 1].chars().next_back().is_some_and(is_label_char));
+            || (b == Some('.')
+                && before[..before.len() - 1]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_label_char));
         let glued_after = a.is_some_and(is_label_char)
             || (a == Some('.') && after[1..].chars().next().is_some_and(is_label_char));
         !glued_before && !glued_after
@@ -152,6 +159,7 @@ impl MemoryBlockStore {
         max_depth: u32,
         relation: Option<&str>,
     ) -> Result<Vec<(String, u32)>> {
+        let max_depth = max_depth.min(8);
         let mut stmt = self.conn.prepare(
             "WITH RECURSIVE walk(label, depth) AS ( \
                  SELECT ?1, 0 \
@@ -161,7 +169,7 @@ impl MemoryBlockStore {
                  WHERE w.depth < ?2 AND (?3 IS NULL OR l.relation = ?3) \
              ) \
              SELECT label, MIN(depth) AS d FROM walk \
-             WHERE label != ?1 GROUP BY label ORDER BY d, label",
+             WHERE label != ?1 GROUP BY label ORDER BY d, label LIMIT 1000",
         )?;
         let rows = stmt.query_map(params![start, max_depth, relation], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
@@ -205,7 +213,11 @@ impl MemoryBlockStore {
             .collect();
         let mut recent: Vec<&MemoryBlock> = active
             .iter()
-            .filter(|b| b.updated_at.as_deref().is_some_and(|u| u >= cutoff.as_str()))
+            .filter(|b| {
+                b.updated_at
+                    .as_deref()
+                    .is_some_and(|u| u >= cutoff.as_str())
+            })
             .collect();
         recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         recent.truncate(MENTION_MAX_RECENT);
@@ -297,8 +309,14 @@ impl MemoryBlockStore {
             "DELETE FROM memory_edges WHERE src = ?1 OR dst = ?1",
             params![label],
         )?;
-        self.conn
-            .execute("DELETE FROM memory_embeddings WHERE label = ?1", params![label])?;
+        self.conn.execute(
+            "DELETE FROM memory_embeddings WHERE label = ?1",
+            params![label],
+        )?;
+        self.conn.execute(
+            "DELETE FROM doc_edges WHERE src = ?1 OR dst = ?1",
+            params![label],
+        )?;
         Ok(())
     }
 }
@@ -389,13 +407,31 @@ mod tests {
 
     #[test]
     fn mentions_are_whole_token_case_insensitive_and_refreshed() {
-        assert!(mentions_label("see deployment_runbook_v2.", "deployment_runbook_v2"));
-        assert!(!mentions_label("see deployment_runbook_v2", "deployment_runbook"));
-        assert!(!mentions_label("x-deployment_runbook", "deployment_runbook"));
+        assert!(mentions_label(
+            "see deployment_runbook_v2.",
+            "deployment_runbook_v2"
+        ));
+        assert!(!mentions_label(
+            "see deployment_runbook_v2",
+            "deployment_runbook"
+        ));
+        assert!(!mentions_label(
+            "x-deployment_runbook",
+            "deployment_runbook"
+        ));
         // Korean particle after the label still counts; a version dot does not.
-        assert!(mentions_label("deployment_runbook_v2를 따라", "deployment_runbook_v2"));
-        assert!(mentions_label("see release_notes_v1. next", "release_notes_v1"));
-        assert!(!mentions_label("see release_notes_v1.2 next", "release_notes_v1"));
+        assert!(mentions_label(
+            "deployment_runbook_v2를 따라",
+            "deployment_runbook_v2"
+        ));
+        assert!(mentions_label(
+            "see release_notes_v1. next",
+            "release_notes_v1"
+        ));
+        assert!(!mentions_label(
+            "see release_notes_v1.2 next",
+            "release_notes_v1"
+        ));
         assert_eq!(label_weight("배포가이드"), 10);
 
         let s = MemoryBlockStore::in_memory().unwrap();
@@ -417,7 +453,10 @@ mod tests {
         // Content no longer names it: the edge goes away.
         write("nothing relevant any more");
         s.link_mentions().unwrap();
-        assert!(s.traverse("release_plan", 1, Some(REL_MENTIONS)).unwrap().is_empty());
+        assert!(s
+            .traverse("release_plan", 1, Some(REL_MENTIONS))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

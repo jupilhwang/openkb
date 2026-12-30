@@ -96,22 +96,51 @@ impl McpServer {
         // Index the directory on a blocking thread
         let canonical_clone = canonical.clone();
         let start = std::time::Instant::now();
-        let docs = match tokio::task::spawn_blocking(move || {
-            FileIndexer::new(canonical_clone).index()
-        })
-        .await
-        {
-            Ok(docs) => docs,
-            Err(e) => {
-                self.state.indexing_in_progress.store(false, Ordering::Release);
-                eprintln!("[openkb] Reindex spawn_blocking failed: {e}");
-                return status("❌", "Error", "indexing task failed unexpectedly");
-            }
-        };
+        let docs =
+            match tokio::task::spawn_blocking(move || FileIndexer::new(canonical_clone).index())
+                .await
+            {
+                Ok(docs) => docs,
+                Err(e) => {
+                    self.state
+                        .indexing_in_progress
+                        .store(false, Ordering::Release);
+                    eprintln!("[openkb] Reindex spawn_blocking failed: {e}");
+                    return status("❌", "Error", "indexing task failed unexpectedly");
+                }
+            };
 
         let doc_count = docs.len();
+        let keep: std::collections::HashSet<&str> = docs.iter().map(|d| d.id.as_str()).collect();
+        let stale: Vec<String> = self
+            .state
+            .documents
+            .lock()
+            .await
+            .values()
+            .filter(|d| {
+                std::path::Path::new(&d.path).starts_with(&canonical)
+                    && !keep.contains(d.id.as_str())
+            })
+            .map(|d| d.id.clone())
+            .collect();
+
+        if let Some(db) = self.state.doc_db.clone() {
+            let conn = db.lock().await;
+            if let Err(e) = crate::server::delete_docs_from_db(
+                &conn,
+                &self.state.config.embedding_model,
+                &stale,
+            ) {
+                eprintln!("[openkb] stale document delete failed: {e}");
+            }
+            crate::server::fts_backfill_blocking(&conn, &docs);
+        }
         {
             let store = self.state.memory_store.lock().await;
+            if let Err(e) = store.remove_document_graph_nodes(&stale) {
+                eprintln!("[openkb] stale graph delete failed: {e}");
+            }
             if let Err(e) = store.sync_document_graph(&docs, false) {
                 eprintln!("[openkb] document graph sync failed: {e}");
             }
@@ -120,6 +149,9 @@ impl McpServer {
         // Store documents and rebuild BM25 index
         {
             let mut doc_map = self.state.documents.lock().await;
+            for id in &stale {
+                doc_map.remove(id);
+            }
             for doc in &docs {
                 doc_map.insert(doc.id.clone(), doc.clone());
             }
@@ -132,17 +164,27 @@ impl McpServer {
                 bm25.add_document(id, &tokens);
             }
         }
+        crate::server::index_embeddings(self.state.clone()).await;
 
         // Invariant: bm25_ready=true iff bm25_index reflects current documents
         self.state.bm25_ready.store(true, Ordering::Release);
-        self.state.indexing_in_progress.store(false, Ordering::Release);
+        self.state
+            .indexing_in_progress
+            .store(false, Ordering::Release);
 
-        eprintln!("[openkb] Reindexed {} documents in {:?}", doc_count, start.elapsed());
+        eprintln!(
+            "[openkb] Reindexed {} documents in {:?}",
+            doc_count,
+            start.elapsed()
+        );
 
         status(
             "✅",
             "Indexed",
-            &format!("directory '{}' ({doc_count} documents)", canonical.display()),
+            &format!(
+                "directory '{}' ({doc_count} documents)",
+                canonical.display()
+            ),
         )
     }
 
@@ -195,9 +237,7 @@ impl McpServer {
     async fn system_check_onboarding(&self) -> String {
         let store = self.state.memory_store.lock().await;
         match store.get_block("project-overview") {
-            Ok(Some(_)) => {
-                status("✅", "Onboarding complete", "project-overview block exists")
-            }
+            Ok(Some(_)) => status("✅", "Onboarding complete", "project-overview block exists"),
             _ => status(
                 "ℹ️",
                 "Onboarding not performed yet",
@@ -229,7 +269,11 @@ impl McpServer {
                             stats.capacity_bytes_used,
                             stats.capacity_bytes_max
                         );
-                        status("✅", "Maintenance complete", &format!("{consolidation} | {health}"))
+                        status(
+                            "✅",
+                            "Maintenance complete",
+                            &format!("{consolidation} | {health}"),
+                        )
                     }
                     Err(e) => status(
                         "✅",

@@ -106,6 +106,7 @@ pub struct BlockUpdates {
     pub description: Option<String>,
     pub limit: Option<i32>,
     pub tags: Option<Vec<String>>,
+    pub importance: Option<f64>,
     /// None = unchanged; Some("") clears the field.
     pub prediction: Option<String>,
     pub verify_by: Option<String>,

@@ -52,7 +52,9 @@ pub struct SearchParams {
     #[schemars(description = "Collection: 'documents' (default), 'memory', or 'all'")]
     pub collection: Option<String>,
     /// Search mode: 'hybrid' (default), 'bm25', 'relevance', 'fts', 'semantic', or 'expanded'.
-    #[schemars(description = "Mode: 'hybrid' (default), 'bm25', 'relevance', 'fts', 'semantic', or 'expanded'")]
+    #[schemars(
+        description = "Mode: 'hybrid' (default), 'bm25', 'relevance', 'fts', 'semantic', or 'expanded'"
+    )]
     pub mode: Option<String>,
     /// Enable query expansion (2 variants, RRF).
     #[schemars(description = "Enable query expansion (default from config)")]
@@ -107,8 +109,8 @@ pub struct MemoryParams {
     /// Block description.
     #[schemars(description = "Block description")]
     pub description: Option<String>,
-    /// Character limit for block content.
-    #[schemars(description = "Character limit")]
+    /// Positive byte limit for block content.
+    #[schemars(description = "Positive byte limit")]
     pub limit: Option<i64>,
     /// Tags for filtering or assignment.
     #[schemars(description = "Tags")]
@@ -209,7 +211,6 @@ pub struct SystemParams {
     pub max_chars: Option<u32>,
 }
 
-
 /// Parameters for the `openkb_search` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct AgentSearchParams {
@@ -229,7 +230,9 @@ pub struct AgentSearchParams {
     #[schemars(description = "Project filter for memory")]
     pub project: Option<String>,
     /// Mode: bm25, relevance, fts, semantic, hybrid (default), expanded.
-    #[schemars(description = "Search mode: bm25, relevance, fts, semantic, hybrid (default), expanded")]
+    #[schemars(
+        description = "Search mode: bm25, relevance, fts, semantic, hybrid (default), expanded"
+    )]
     pub mode: Option<String>,
     /// Maximum results to return.
     #[schemars(description = "Top K results (default 5)")]
@@ -563,7 +566,8 @@ mod coerce_tests {
 
     #[test]
     fn trigger_as_object_extracts_file_path() {
-        let json = r#"{"action": "recall", "trigger": {"filePath": "/Users/jhwang/.config/opencode"}}"#;
+        let json =
+            r#"{"action": "recall", "trigger": {"filePath": "/Users/jhwang/.config/opencode"}}"#;
         let params: MemoryParams = serde_json::from_str(json).unwrap();
         assert_eq!(
             params.trigger.as_deref(),

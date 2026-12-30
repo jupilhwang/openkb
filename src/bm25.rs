@@ -98,6 +98,16 @@ impl BM25Search {
 
     /// Search the index and return up to `limit` results ranked by BM25 score.
     pub fn search(&self, query_tokens: &[String], limit: usize) -> Vec<SearchResult> {
+        self.search_filtered(query_tokens, limit, None)
+    }
+
+    /// Search only documents in `allowed` before applying the result limit.
+    pub fn search_filtered(
+        &self,
+        query_tokens: &[String],
+        limit: usize,
+        allowed: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<SearchResult> {
         let n = self.doc_count as f64;
         if n == 0.0 || query_tokens.is_empty() {
             return Vec::new();
@@ -112,7 +122,7 @@ impl BM25Search {
 
         let mut ranked: Vec<(String, f64)> = scores
             .into_iter()
-            .filter(|(_, score)| *score > 0.0)
+            .filter(|(id, score)| *score > 0.0 && allowed.map_or(true, |a| a.contains(id)))
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         ranked.truncate(limit);
@@ -311,5 +321,17 @@ mod tests {
         let bm25 = BM25Search::new();
         assert!((bm25.k1 - 1.5).abs() < f64::EPSILON);
         assert!((bm25.b - 0.75).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn filtered_search_excludes_before_limit() {
+        let mut bm25 = BM25Search::new();
+        for i in 0..10 {
+            bm25.add_document(&format!("doc{i}"), &[String::from("common")]);
+        }
+        let allowed: std::collections::HashSet<String> = ["doc9".to_string()].into_iter().collect();
+        let results = bm25.search_filtered(&[String::from("common")], 1, Some(&allowed));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "doc9");
     }
 }

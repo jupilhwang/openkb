@@ -128,9 +128,7 @@ fn extract_external_reference_links(content: &str, results: &mut Vec<(String, St
                 let after = pos + 1;
                 if after < content_len {
                     // Try #Arch/ first (longest prefix wins)
-                    if after + 5 <= content_len
-                        && &content_bytes[after..after + 5] == b"Arch/"
-                    {
+                    if after + 5 <= content_len && &content_bytes[after..after + 5] == b"Arch/" {
                         let name_start = after + 5;
                         let mut name_end = name_start;
                         while name_end < content_len
@@ -156,9 +154,7 @@ fn extract_external_reference_links(content: &str, results: &mut Vec<(String, St
                     }
 
                     // Try #PRD/ next
-                    if after + 4 <= content_len
-                        && &content_bytes[after..after + 4] == b"PRD/"
-                    {
+                    if after + 4 <= content_len && &content_bytes[after..after + 4] == b"PRD/" {
                         let name_start = after + 4;
                         let mut name_end = name_start;
                         while name_end < content_len
@@ -170,10 +166,7 @@ fn extract_external_reference_links(content: &str, results: &mut Vec<(String, St
                         }
                         if name_end > name_start {
                             let name = &content[name_start..name_end];
-                            results.push((
-                                format!("Wiki/PRD/{name}"),
-                                "references".to_string(),
-                            ));
+                            results.push((format!("Wiki/PRD/{name}"), "references".to_string()));
                         }
                         pos = if name_end > name_start {
                             name_end
@@ -186,16 +179,11 @@ fn extract_external_reference_links(content: &str, results: &mut Vec<(String, St
                     // Try #<digits> (issue reference)
                     if content_bytes[after].is_ascii_digit() {
                         let mut num_end = after;
-                        while num_end < content_len
-                            && content_bytes[num_end].is_ascii_digit()
-                        {
+                        while num_end < content_len && content_bytes[num_end].is_ascii_digit() {
                             num_end += 1;
                         }
                         let num = &content[after..num_end];
-                        results.push((
-                            format!("Wiki/Issue/{num}"),
-                            "references".to_string(),
-                        ));
+                        results.push((format!("Wiki/Issue/{num}"), "references".to_string()));
                         pos = num_end;
                         continue;
                     }
@@ -268,15 +256,10 @@ pub(crate) fn compute_recency_factor(timestamp: Option<&str>) -> f64 {
 /// Truncate content to the block's character limit.
 pub(crate) fn truncate_to_limit(content: &str, limit: i32) -> String {
     let limit = limit.max(0) as usize;
-    if content.len() <= limit {
+    if content.chars().count() <= limit {
         return content.to_string();
     }
-    // Find the nearest char boundary at or before limit
-    let mut end = limit;
-    while end > 0 && !content.is_char_boundary(end) {
-        end -= 1;
-    }
-    content[..end].to_string()
+    content.chars().take(limit).collect()
 }
 
 /// Compute similarity ratio between two strings.
@@ -294,7 +277,10 @@ pub(crate) fn similarity_ratio(a: &str, b: &str) -> f64 {
 /// the ratio can never reach `threshold` and we return 0 without computing
 /// the full Damerau-Levenshtein distance.
 pub(crate) fn similarity_ratio_thresholded(a: &str, b: &str, threshold: f64) -> f64 {
-    debug_assert!((0.0..=1.0).contains(&threshold), "threshold must be in [0, 1]");
+    debug_assert!(
+        (0.0..=1.0).contains(&threshold),
+        "threshold must be in [0, 1]"
+    );
     // strsim normalizes by character count, so the guard must too — byte
     // lengths would wrongly early-exit multi-byte UTF-8 strings.
     let ca = a.chars().count();

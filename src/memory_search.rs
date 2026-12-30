@@ -126,9 +126,10 @@ pub fn rank_texts_with_semantic(
     let mut sem = semantic.to_vec();
     sem.retain(|(idx, _)| *idx < texts.len());
     sem.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let semantic_complete = !texts.is_empty() && sem.len() == texts.len();
     let ranked = match mode {
-        SearchMode::Semantic if !sem.is_empty() => sem,
-        SearchMode::Hybrid if !sem.is_empty() => rrf_merge(&[lexical, sem]),
+        SearchMode::Semantic if semantic_complete => sem,
+        SearchMode::Hybrid if semantic_complete => rrf_merge(&[lexical, sem]),
         _ => lexical,
     };
     let mut ranked = ranked;
@@ -176,9 +177,13 @@ mod tests {
             "beta only".to_string(),
             "gamma only".to_string(),
         ];
-        let semantic = vec![(2, 0.99), (0, 0.5)];
-        let semantic_only = rank_texts_with_semantic(&texts, "alpha", SearchMode::Semantic, &semantic, 10);
+        let semantic = vec![(2, 0.99), (0, 0.5), (1, 0.1)];
+        let semantic_only =
+            rank_texts_with_semantic(&texts, "alpha", SearchMode::Semantic, &semantic, 10);
         assert_eq!(semantic_only[0].0, 2);
+        let partial =
+            rank_texts_with_semantic(&texts, "alpha", SearchMode::Semantic, &semantic[..2], 10);
+        assert_eq!(partial[0].0, 0);
         let hybrid = rank_texts_with_semantic(&texts, "alpha", SearchMode::Hybrid, &semantic, 10);
         assert!(hybrid.iter().any(|(i, _)| *i == 2));
         assert!(hybrid.iter().any(|(i, _)| *i == 0));

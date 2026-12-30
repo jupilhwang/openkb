@@ -27,6 +27,9 @@ impl MemoryBlockStore {
     /// Get a block by label, or None if not found.
     pub fn get_block(&self, label: &str) -> Result<Option<MemoryBlock>> {
         validate_label(label)?;
+        if label == "Wiki/Index" {
+            self.flush_wiki_index()?;
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT * FROM memory_blocks WHERE label = ?1")?;
@@ -154,7 +157,7 @@ impl MemoryBlockStore {
             && block.label != "Wiki/Index"
             && !block.label.starts_with("Wiki/Category/")
         {
-            self.update_wiki_links(&block.label, &content)?;
+            self.update_wiki_links(&block.label, &content, existing.as_ref(), &block.related_to)?;
         }
 
         // Auto-maintain Wiki/Index when a wiki page is written
@@ -182,6 +185,7 @@ impl MemoryBlockStore {
 
     /// List blocks with optional filters.
     pub fn list_blocks(&self, filters: &ListFilters) -> Result<Vec<MemoryBlock>> {
+        self.flush_wiki_index()?;
         let mut conditions: Vec<String> = Vec::new();
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -276,6 +280,10 @@ impl MemoryBlockStore {
         let new_desc = updates.description.as_deref().unwrap_or(&block.description);
         let new_limit = updates.limit.unwrap_or(block.limit);
         let new_tags = updates.tags.as_ref().unwrap_or(&block.tags);
+        let new_importance = updates
+            .importance
+            .unwrap_or(block.importance)
+            .clamp(0.0, 1.0);
         let tags_json = serde_json::to_string(new_tags).unwrap_or_else(|_| "[]".to_string());
         let content = truncate_to_limit(&block.content, new_limit);
         let new_prediction = match updates.prediction.as_deref() {
@@ -295,7 +303,8 @@ impl MemoryBlockStore {
         self.conn.execute(
             "UPDATE memory_blocks \
              SET scope=?1, project=?2, description=?3, \"limit\"=?4, tags=?5, \
-                 content=?6, prediction=?7, verify_by=?8, outcome=?9, updated_at=?10 \
+                 content=?6, prediction=?7, verify_by=?8, outcome=?9, updated_at=?10, \
+                 importance=?12 \
              WHERE label=?11",
             params![
                 new_scope,
@@ -308,7 +317,8 @@ impl MemoryBlockStore {
                 new_verify_by,
                 new_outcome,
                 now,
-                label
+                label,
+                new_importance,
             ],
         )?;
 
@@ -321,9 +331,7 @@ impl MemoryBlockStore {
             include_event_logs: true,
             ..Default::default()
         })?;
-        blocks.retain(|b| {
-            is_verification_due(b.verify_by.as_deref(), b.outcome.as_deref(), now)
-        });
+        blocks.retain(|b| is_verification_due(b.verify_by.as_deref(), b.outcome.as_deref(), now));
         blocks.sort_by(|a, b| {
             a.verify_by
                 .cmp(&b.verify_by)
@@ -350,65 +358,103 @@ impl MemoryBlockStore {
         self.set_block(&updated)
     }
 
-    /// Extract WikiLinks from content and update `related_to` for the current
-    /// block and backlinks on any target blocks that exist.
-    fn update_wiki_links(&self, label: &str, content: &str) -> Result<()> {
-        let links = extract_wiki_links(content);
-
-        // Filter out self-references
-        let links: Vec<_> = links
+    /// Diff auto-generated WikiLinks while preserving caller-supplied relations.
+    fn update_wiki_links(
+        &self,
+        label: &str,
+        content: &str,
+        previous: Option<&MemoryBlock>,
+        supplied_related: &[serde_json::Value],
+    ) -> Result<()> {
+        let links: Vec<_> = extract_wiki_links(content)
             .into_iter()
             .filter(|(target, _)| target != label)
             .collect();
-
-        if links.is_empty() {
-            return Ok(());
-        }
-
+        let previous_auto: std::collections::HashSet<String> = previous
+            .map(|b| {
+                b.related_to
+                    .iter()
+                    .filter(|r| r.get("relation").and_then(|v| v.as_str()) == Some("references"))
+                    .filter_map(|r| r.get("label").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let new_targets: std::collections::HashSet<&str> =
+            links.iter().map(|(target, _)| target.as_str()).collect();
         let now = Utc::now().to_rfc3339();
 
-        // Build related_to entries for the current block
-        let related_to: Vec<serde_json::Value> = links
+        let mut related_to: Vec<serde_json::Value> = supplied_related
             .iter()
-            .map(|(target, relation)| {
-                serde_json::json!({"label": target, "relation": relation})
+            .filter(|r| {
+                let old_auto = r.get("relation").and_then(|v| v.as_str()) == Some("references")
+                    && r.get("label")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|target| previous_auto.contains(target));
+                !old_auto
             })
+            .cloned()
             .collect();
+        for (target, relation) in &links {
+            let link = serde_json::json!({"label": target, "relation": relation});
+            if !related_to.contains(&link) {
+                related_to.push(link);
+            }
+        }
         let related_json = serde_json::to_string(&related_to)?;
-
-        // Update current block's related_to
         self.conn.execute(
             "UPDATE memory_blocks SET related_to = ?1, updated_at = ?2 WHERE label = ?3",
             params![related_json, now, label],
         )?;
 
-        // Add backlinks to target blocks that exist
+        // Remove backlinks that the old content no longer supports.
+        for old_target in previous_auto
+            .iter()
+            .filter(|target| !new_targets.contains(target.as_str()))
+        {
+            if let Some(target_block) = self.get_block(old_target)? {
+                if target_block.read_only {
+                    continue;
+                }
+                let updated_related: Vec<_> = target_block
+                    .related_to
+                    .iter()
+                    .filter(|r| {
+                        !(r.get("label").and_then(|v| v.as_str()) == Some(label)
+                            && r.get("relation").and_then(|v| v.as_str()) == Some("referenced_by"))
+                    })
+                    .cloned()
+                    .collect();
+                if updated_related.len() != target_block.related_to.len() {
+                    self.conn.execute(
+                        "UPDATE memory_blocks SET related_to = ?1, updated_at = ?2 WHERE label = ?3",
+                        params![serde_json::to_string(&updated_related)?, now, old_target],
+                    )?;
+                }
+            }
+        }
+
         for (target, _) in &links {
             if let Some(target_block) = self.get_block(target)? {
                 if target_block.read_only {
                     continue;
                 }
-                // Check if backlink already exists to avoid duplicates
                 let has_backlink = target_block.related_to.iter().any(|r| {
                     r.get("label").and_then(|v| v.as_str()) == Some(label)
                         && r.get("relation").and_then(|v| v.as_str()) == Some("referenced_by")
                 });
-
                 if !has_backlink {
                     let mut updated_related = target_block.related_to.clone();
                     updated_related.push(serde_json::json!({
                         "label": label,
                         "relation": "referenced_by"
                     }));
-                    let target_related_json = serde_json::to_string(&updated_related)?;
                     self.conn.execute(
                         "UPDATE memory_blocks SET related_to = ?1, updated_at = ?2 WHERE label = ?3",
-                        params![target_related_json, now, target],
+                        params![serde_json::to_string(&updated_related)?, now, target],
                     )?;
                 }
             }
         }
-
         Ok(())
     }
 
@@ -422,22 +468,32 @@ impl MemoryBlockStore {
     /// itself and `Wiki/Category/*`), groups them by the first path segment after
     /// `Wiki/`, and writes a Markdown-formatted index.
     pub fn update_wiki_index(&self) -> Result<()> {
-        // Debounce: skip rebuild if within 5 seconds of last one.
-        // Prevents write amplification when multiple Wiki pages are written
-        // rapidly (e.g., bulk import). At <100 pages the cost is negligible,
-        // but this guard keeps it predictable at any scale.
+        self.wiki_index_dirty.set(true);
         let now = Utc::now().timestamp_millis() as u64;
         let last = self.last_index_update_at.get();
-        if last > 0 && now - last < 5000 {
+        if last > 0 && now.saturating_sub(last) < 5000 {
             return Ok(());
         }
-        self.last_index_update_at.set(now);
+        self.rebuild_wiki_index()
+    }
 
+    fn flush_wiki_index(&self) -> Result<()> {
+        if self.wiki_index_dirty.get() {
+            self.rebuild_wiki_index()?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_wiki_index(&self) -> Result<()> {
+        self.wiki_index_dirty.set(false);
+        self.last_index_update_at
+            .set(Utc::now().timestamp_millis() as u64);
         let mut stmt = self.conn.prepare(
             r#"SELECT * FROM memory_blocks
                WHERE label LIKE 'Wiki/%'
                  AND label != 'Wiki/Index'
                  AND label NOT LIKE 'Wiki/Category/%'
+                 AND archived = 0
                ORDER BY label"#,
         )?;
         let blocks: Vec<MemoryBlock> = stmt

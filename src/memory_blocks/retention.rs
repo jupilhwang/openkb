@@ -93,6 +93,9 @@ impl MemoryBlockStore {
     /// Archive a block (set archived=1, record archived_at).
     pub fn archive_block(&self, label: &str) -> Result<()> {
         validate_label(label)?;
+        if self.get_block(label)?.is_some_and(|b| b.read_only) {
+            return Err(crate::error::OpenkbError::ReadOnly(label.to_string()));
+        }
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE memory_blocks SET archived = 1, archived_at = ?1 WHERE label = ?2",
@@ -107,6 +110,7 @@ impl MemoryBlockStore {
         let block = self.get_block(label)?;
         match block {
             None => Ok(None),
+            Some(b) if b.read_only => Err(crate::error::OpenkbError::ReadOnly(label.to_string())),
             Some(b) if !b.archived => Ok(None),
             Some(_) => {
                 let now = Utc::now().to_rfc3339();

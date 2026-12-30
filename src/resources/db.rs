@@ -9,6 +9,8 @@ use super::{IngestOptions, ResourceError, ResourceRecord};
 
 const MAX_ROWS_PER_CHUNK: usize = 50;
 const MAX_CHARS_PER_CHUNK: usize = 8000;
+const MAX_ROWS_PER_TABLE: usize = 10_000;
+const MAX_TABLES_PER_SOURCE: usize = 500;
 
 pub fn redact_url(raw: &str) -> String {
     if let Some((scheme, rest)) = raw.split_once("://") {
@@ -113,10 +115,7 @@ pub fn validate_read_only_query(query: &str) -> Result<(), ResourceError> {
 }
 
 fn validate_identifier(name: &str) -> Result<(), ResourceError> {
-    let ok = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if ok {
         Ok(())
     } else {
@@ -209,9 +208,40 @@ fn write_db_record(
     source_redacted: &str,
     opts: &IngestOptions,
 ) -> Result<ResourceRecord, ResourceError> {
-    let _ = vfs.remove(dir_rel);
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_rel = format!("{dir_rel}.tmp-{nonce}");
     for (filename, content) in files {
-        vfs.write(&format!("{dir_rel}/{filename}"), content)?;
+        vfs.write(&format!("{tmp_rel}/{filename}"), content)?;
+    }
+    let final_path = vfs.resolve(dir_rel)?;
+    let tmp_path = vfs.resolve(&tmp_rel)?;
+    let backup_path = vfs.resolve(&format!("{dir_rel}.bak-{nonce}"))?;
+    if backup_path.exists() {
+        let _ = std::fs::remove_dir_all(&backup_path);
+    }
+    let had_existing = final_path.exists();
+    if had_existing {
+        std::fs::rename(&final_path, &backup_path).map_err(|e| {
+            let _ = vfs.remove(&tmp_rel);
+            ResourceError::Io(e)
+        })?;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        if had_existing {
+            let _ = std::fs::rename(&backup_path, &final_path);
+        }
+        let _ = vfs.remove(&tmp_rel);
+        return Err(ResourceError::Io(e));
+    }
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup_path);
     }
     Ok(ResourceRecord {
         uri: format!("viking://{dir_rel}"),
@@ -280,6 +310,12 @@ pub fn ingest_sqlite(
                 .map_err(|e| ResourceError::Database(format!("failed to list tables: {e}")))?;
             rows.filter_map(|r| r.ok()).collect()
         };
+        if names.len() > MAX_TABLES_PER_SOURCE {
+            return Err(ResourceError::Database(format!(
+                "source has {} tables; limit is {MAX_TABLES_PER_SOURCE}",
+                names.len()
+            )));
+        }
         for table in names {
             validate_identifier(&table)?;
             let (headers, rows) = sqlite_run(&conn, &format!("SELECT * FROM \"{table}\""))?;
@@ -315,9 +351,7 @@ fn sqlite_run(
                     rusqlite::types::ValueRef::Null => String::new(),
                     rusqlite::types::ValueRef::Integer(n) => n.to_string(),
                     rusqlite::types::ValueRef::Real(f) => f.to_string(),
-                    rusqlite::types::ValueRef::Text(b) => {
-                        String::from_utf8_lossy(b).into_owned()
-                    }
+                    rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
                     rusqlite::types::ValueRef::Blob(b) => format!("<blob {} bytes>", b.len()),
                 };
                 cells.push(val);
@@ -327,6 +361,11 @@ fn sqlite_run(
         .map_err(|e| ResourceError::Database(format!("query failed: {e}")))?;
     let mut out = Vec::new();
     for row in rows {
+        if out.len() >= MAX_ROWS_PER_TABLE {
+            return Err(ResourceError::Database(format!(
+                "result set exceeds the {MAX_ROWS_PER_TABLE} row limit"
+            )));
+        }
         out.push(row.map_err(|e| ResourceError::Database(format!("row read failed: {e}")))?);
     }
     Ok((headers, out))
@@ -389,7 +428,11 @@ pub fn ingest_postgres(
         let stmt = client.prepare(query).map_err(|e| {
             ResourceError::Database(sanitize_error(&format!("query failed: {e}"), url))
         })?;
-        let headers: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
+        let headers: Vec<String> = stmt
+            .columns()
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect();
         let rows = client.query(&stmt, &[]).map_err(|e| {
             ResourceError::Database(sanitize_error(&format!("query failed: {e}"), url))
         })?;
@@ -425,8 +468,11 @@ pub fn ingest_postgres(
             let stmt = client.prepare(&sql).map_err(|e| {
                 ResourceError::Database(sanitize_error(&format!("query failed: {e}"), url))
             })?;
-            let headers: Vec<String> =
-                stmt.columns().iter().map(|c| c.name().to_string()).collect();
+            let headers: Vec<String> = stmt
+                .columns()
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect();
             let rows = client.query(&stmt, &[]).map_err(|e| {
                 ResourceError::Database(sanitize_error(&format!("query failed: {e}"), url))
             })?;
@@ -447,11 +493,7 @@ pub fn ingest_postgres(
 
 fn pg_rows(rows: &[postgres::Row], _stmt: &postgres::Statement) -> Vec<Vec<String>> {
     rows.iter()
-        .map(|row| {
-            (0..row.columns().len())
-                .map(|i| pg_cell(row, i))
-                .collect()
-        })
+        .map(|row| (0..row.columns().len()).map(|i| pg_cell(row, i)).collect())
         .collect()
 }
 
@@ -526,7 +568,10 @@ mod tests {
             "SELECT 1; DROP TABLE users",
             "PRAGMA table_info(users)",
         ] {
-            assert!(validate_read_only_query(bad).is_err(), "should reject: {bad}");
+            assert!(
+                validate_read_only_query(bad).is_err(),
+                "should reject: {bad}"
+            );
         }
     }
 

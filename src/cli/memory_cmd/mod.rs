@@ -316,7 +316,8 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             memory_type,
             limit,
             include_archived,
-            ..
+            decay_aware,
+            min_importance,
         } => actions::handle_list(
             store,
             scope,
@@ -325,6 +326,8 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             memory_type.as_deref(),
             *limit,
             *include_archived,
+            *decay_aware,
+            *min_importance,
             json_output,
         ),
         MemoryAction::Search { query, limit } => {
@@ -339,7 +342,7 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             verify_by,
             outcome,
             archived,
-            ..
+            importance,
         } => actions::handle_update(
             store,
             label,
@@ -350,6 +353,7 @@ fn dispatch(store: &MemoryBlockStore, args: &MemoryArgs, json_output: bool) -> a
             verify_by.as_deref(),
             outcome.as_deref(),
             *archived,
+            *importance,
             json_output,
         ),
         MemoryAction::Replace {

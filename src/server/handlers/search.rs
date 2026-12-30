@@ -174,13 +174,17 @@ impl McpServer {
             .collect();
 
         let mut hits = match mode {
-            SearchMode::Bm25 | SearchMode::Fts => {
-                self.bm25_search_docs(query, limit, &filtered).await
-            }
-            SearchMode::Semantic => match self.semantic_search_docs(query, limit, &filtered).await {
+            SearchMode::Bm25 => self.bm25_search_docs(query, limit, &filtered).await,
+            SearchMode::Fts => match self.fts_search_docs(query, limit, &filtered).await {
                 Some(r) => r,
                 None => self.bm25_search_docs(query, limit, &filtered).await,
             },
+            SearchMode::Semantic => {
+                match self.semantic_search_docs(query, limit, &filtered).await {
+                    Some(r) => r,
+                    None => self.bm25_search_docs(query, limit, &filtered).await,
+                }
+            }
             SearchMode::Hybrid => {
                 let expand_active = expand || self.state.config.query_expansion_enabled;
                 match self
@@ -224,14 +228,15 @@ impl McpServer {
         docs: &HashMap<String, Document>,
     ) -> Vec<SearchHit> {
         let query_tokens = tokenize(query);
+        let allowed: std::collections::HashSet<String> = docs.keys().cloned().collect();
         let results = if self.state.bm25_ready.load(Ordering::Relaxed) {
             self.state
                 .bm25_index
                 .lock()
                 .await
-                .search(&query_tokens, limit * 3)
+                .search_filtered(&query_tokens, limit, Some(&allowed))
         } else {
-            build_bm25_from_docs(docs, None).search(&query_tokens, limit * 3)
+            build_bm25_from_docs(docs, None).search_filtered(&query_tokens, limit, Some(&allowed))
         };
 
         results
@@ -255,6 +260,42 @@ impl McpServer {
             .collect()
     }
 
+    async fn fts_search_docs(
+        &self,
+        query: &str,
+        limit: usize,
+        docs: &HashMap<String, Document>,
+    ) -> Option<Vec<SearchHit>> {
+        let db = self.state.doc_db.clone()?;
+        let fts = FTS5Search::new("").ok()?;
+        let allowed: std::collections::HashSet<String> = docs.keys().cloned().collect();
+        let conn = db.lock().await;
+        let results = fts
+            .search_filtered(&conn, query, limit, Some(&allowed))
+            .ok()?;
+        drop(conn);
+        let out: Vec<SearchHit> = results
+            .into_iter()
+            .filter_map(|r| {
+                let doc = docs.get(&r.id)?;
+                Some(SearchHit {
+                    id: r.id,
+                    uri: None,
+                    path: Some(doc.path.clone()),
+                    title: Some(doc_title(doc)),
+                    snippet: extract_query_snippet(&doc.content, query),
+                    score: r.score,
+                    metadata: serde_json::json!({
+                        "source": "document",
+                        "mode": "fts",
+                    }),
+                })
+            })
+            .take(limit)
+            .collect();
+        (!out.is_empty()).then_some(out)
+    }
+
     async fn semantic_search_docs(
         &self,
         query: &str,
@@ -269,8 +310,17 @@ impl McpServer {
             .with_query_prefix(cfg.embedding_query_prefix.clone());
         let query_emb = semantic.embed_query(query).await?;
         let conn_guard = db.lock().await;
+        let pairs: Vec<(String, String)> = docs
+            .values()
+            .map(|d| (d.id.clone(), d.content.clone()))
+            .collect();
+        let pending = semantic.pending_documents(&conn_guard, &pairs).ok()?;
+        if !pending.is_empty() {
+            return None;
+        }
+        let allowed: std::collections::HashSet<String> = docs.keys().cloned().collect();
         let results = semantic
-            .search_with_embedding(&conn_guard, &query_emb, limit * 3)
+            .search_with_embedding_filtered(&conn_guard, &query_emb, limit, Some(&allowed))
             .ok()?;
         drop(conn_guard);
         let out: Vec<SearchHit> = results
@@ -312,9 +362,8 @@ impl McpServer {
             Some(build_bm25_from_docs(docs, None))
         };
         let key = resolve_api_key(&cfg.embedding_base_url);
-        let client =
-            OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
-                .with_api_key(key);
+        let client = OllamaEmbeddingClient::new(&cfg.embedding_base_url, &cfg.embedding_model)
+            .with_api_key(key);
         let semantic = SemanticSearch::new(client, VectorStore::new(&cfg.embedding_model))
             .with_query_prefix(cfg.embedding_query_prefix.clone());
         let reranker = if cfg.use_reranker {
@@ -441,7 +490,7 @@ impl McpServer {
                 );
             }
         }
-        (!scores.is_empty()).then_some(scores)
+        (scores.len() == blocks.len()).then_some(scores)
     }
 
     /// Ranked memory blocks with computed query score.
@@ -503,10 +552,9 @@ impl McpServer {
                 match ts {
                     Some(ts_str) => match chrono::DateTime::parse_from_rfc3339(ts_str) {
                         Ok(dt) => {
-                            let age_days = (now - dt.with_timezone(&chrono::Utc))
-                                .num_seconds()
-                                .max(0) as f64
-                                / 86400.0;
+                            let age_days =
+                                (now - dt.with_timezone(&chrono::Utc)).num_seconds().max(0) as f64
+                                    / 86400.0;
                             age_days <= max_days as f64
                         }
                         Err(_) => true,
@@ -518,10 +566,13 @@ impl McpServer {
         if params.decay_aware {
             let mut blocks: Vec<MemoryBlock> = ranked.into_iter().map(|(b, _)| b).collect();
             apply_decay_scoring(&mut blocks);
-            ranked = blocks.into_iter().map(|b| {
-                let s = b.decay_score;
-                (b, s)
-            }).collect();
+            ranked = blocks
+                .into_iter()
+                .map(|b| {
+                    let s = b.decay_score;
+                    (b, s)
+                })
+                .collect();
         }
         ranked.truncate(limit);
         Ok(ranked)
@@ -534,7 +585,9 @@ impl McpServer {
         mode: SearchMode,
         params: &MemorySearchParams<'_>,
     ) -> Result<Vec<SearchHit>, String> {
-        let ranked = self.collect_memory_ranked(query, limit, mode, params).await?;
+        let ranked = self
+            .collect_memory_ranked(query, limit, mode, params)
+            .await?;
         let store = self.state.memory_store.lock().await;
         for (block, _) in &ranked {
             let _ = store.increment_frequency(&block.label);
@@ -647,17 +700,14 @@ fn hybrid_result_to_hit(
 }
 
 /// Compute decay_score for each block and sort by decay_score descending.
-fn apply_decay_scoring(blocks: &mut [MemoryBlock]) {
+pub(crate) fn apply_decay_scoring(blocks: &mut [MemoryBlock]) {
     let now = chrono::Utc::now();
     for b in blocks.iter_mut() {
         let recency_ref = b.last_accessed.as_deref().or(b.created_at.as_deref());
         let age_days = match recency_ref {
             Some(ts) => match chrono::DateTime::parse_from_rfc3339(ts) {
                 Ok(dt) => {
-                    (now - dt.with_timezone(&chrono::Utc))
-                        .num_seconds()
-                        .max(0) as f64
-                        / 86400.0
+                    (now - dt.with_timezone(&chrono::Utc)).num_seconds().max(0) as f64 / 86400.0
                 }
                 Err(_) => 0.0,
             },
@@ -743,10 +793,7 @@ fn format_document_results(results: &[SearchHit]) -> String {
             let _ = writeln!(output, "**Path**: {path}");
         }
         if let Some(signals) = r.metadata.get("signals").and_then(|s| s.as_object()) {
-            let parts: Vec<String> = signals
-                .iter()
-                .map(|(k, v)| format!("{k}={}", v))
-                .collect();
+            let parts: Vec<String> = signals.iter().map(|(k, v)| format!("{k}={}", v)).collect();
             let _ = writeln!(output, "**Signals**: {}", parts.join(" "));
         }
         if let Some(context) = r.metadata.get("context").and_then(|c| c.as_str()) {
@@ -833,10 +880,20 @@ mod tests {
         if let Some(db) = &server.state.doc_db {
             let conn = db.lock().await;
             let fts = FTS5Search::new("").unwrap();
-            fts.upsert(&conn, "d1", "rust hybrid search implementation", "/docs/a.md", 0, "prose")
-                .unwrap();
+            fts.upsert(
+                &conn,
+                "d1",
+                "rust hybrid search implementation",
+                "/docs/a.md",
+                0,
+                "prose",
+            )
+            .unwrap();
         }
-        server.state.indexing_complete.store(true, Ordering::Relaxed);
+        server
+            .state
+            .indexing_complete
+            .store(true, Ordering::Relaxed);
         server.state.bm25_ready.store(true, Ordering::Relaxed);
     }
 
@@ -887,12 +944,13 @@ mod tests {
     async fn search_results_include_context_metadata() {
         let (dir, server) = test_server();
         seed_docs(&server).await;
-        let tree = crate::context_tree::ContextTree::new(
-            dir.path().join("vfs/.meta/context.json"),
-        );
+        let tree = crate::context_tree::ContextTree::new(dir.path().join("vfs/.meta/context.json"));
         tree.add("/docs", "project documentation").unwrap();
         let out = server.handle_search(search_params("bm25")).await;
-        assert!(out.contains("**Context**: project documentation"), "got: {out}");
+        assert!(
+            out.contains("**Context**: project documentation"),
+            "got: {out}"
+        );
     }
 
     #[tokio::test]

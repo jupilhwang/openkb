@@ -22,7 +22,10 @@ use super::MemoryBlockStore;
 const MENTION_MIN_LABEL: usize = 12;
 
 fn label_weight(label: &str) -> usize {
-    label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+    label
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum()
 }
 
 fn doc_title(doc: &Document) -> String {
@@ -69,8 +72,8 @@ fn mention_tokens(content: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}_./-]+").unwrap());
     re.find_iter(content)
-        .map(|m| m.as_str().to_lowercase())
-        .filter(|t| label_weight(t) >= MENTION_MIN_LABEL)
+        .map(|m| m.as_str().trim_end_matches('.').to_lowercase())
+        .filter(|t| !t.is_empty() && label_weight(t) >= MENTION_MIN_LABEL)
         .collect()
 }
 
@@ -95,6 +98,7 @@ fn resolve_doc_target(
     raw: &str,
     src_path: &str,
     by_path: &HashMap<String, String>,
+    by_suffix: &HashMap<String, Vec<String>>,
     by_name: &HashMap<String, Vec<String>>,
 ) -> Option<String> {
     let mut target = raw.trim().trim_matches(|c| c == '<' || c == '>');
@@ -125,13 +129,10 @@ fn resolve_doc_target(
             return Some(id.clone());
         }
         let suffix = format!("/{}", normalize_path(target));
-        let matches: Vec<&String> = by_path
-            .iter()
-            .filter(|(path, _)| path.ends_with(&suffix))
-            .map(|(_, id)| id)
-            .collect();
-        if matches.len() == 1 {
-            return Some(matches[0].clone());
+        if let Some(matches) = by_suffix.get(&suffix) {
+            if matches.len() == 1 {
+                return Some(matches[0].clone());
+            }
         }
     }
     let name = normalize_path(target)
@@ -156,6 +157,20 @@ impl MemoryBlockStore {
             |r| r.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    /// Remove documents and all incident edges after they leave an index scope.
+    pub fn remove_document_graph_nodes(&self, doc_ids: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for id in doc_ids {
+            tx.execute(
+                "DELETE FROM doc_edges WHERE src = ?1 OR dst = ?1",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM doc_nodes WHERE doc_id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Upsert document nodes and extract document↔document / document↔memory
@@ -186,7 +201,10 @@ impl MemoryBlockStore {
             };
             for id in existing {
                 if !keep.contains(id.as_str()) {
-                    tx.execute("DELETE FROM doc_edges WHERE src = ?1 OR dst = ?1", params![id])?;
+                    tx.execute(
+                        "DELETE FROM doc_edges WHERE src = ?1 OR dst = ?1",
+                        params![id],
+                    )?;
                     tx.execute("DELETE FROM doc_nodes WHERE doc_id = ?1", params![id])?;
                 }
             }
@@ -204,25 +222,35 @@ impl MemoryBlockStore {
             rows.filter_map(|r| r.ok()).collect()
         };
         let memory: Vec<(String, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT label, content FROM memory_blocks WHERE archived = 0",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let mut stmt =
+                tx.prepare("SELECT label, content FROM memory_blocks WHERE archived = 0")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             rows.filter_map(|r| r.ok()).collect()
         };
 
         let mut by_path: HashMap<String, String> = HashMap::new();
+        let mut by_suffix: HashMap<String, Vec<String>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
         let mut mention_targets: HashMap<String, String> = HashMap::new();
         let mut mention_ambiguous: HashSet<String> = HashSet::new();
         for (id, path, title) in &doc_rows {
             if !path.is_empty() {
-                by_path.insert(normalize_path(path), id.clone());
+                let normalized = normalize_path(path);
+                by_path.insert(normalized.clone(), id.clone());
+                let rooted = format!("/{}", normalized.trim_start_matches('/'));
+                for (offset, _) in rooted.match_indices('/') {
+                    by_suffix
+                        .entry(rooted[offset..].to_string())
+                        .or_default()
+                        .push(id.clone());
+                }
             }
             if !title.is_empty() {
-                by_name.entry(title.to_lowercase()).or_default().push(id.clone());
+                by_name
+                    .entry(title.to_lowercase())
+                    .or_default()
+                    .push(id.clone());
             }
             for candidate in [title.as_str(), path.as_str()] {
                 let lowered = candidate.to_lowercase();
@@ -254,7 +282,7 @@ impl MemoryBlockStore {
             tx.execute("DELETE FROM doc_edges WHERE src = ?1", params![doc.id])?;
         }
         tx.execute(
-            "DELETE FROM doc_edges WHERE src IN (SELECT label FROM memory_blocks)",
+            "DELETE FROM doc_edges WHERE src NOT IN (SELECT doc_id FROM doc_nodes)",
             [],
         )?;
 
@@ -274,7 +302,9 @@ impl MemoryBlockStore {
         for doc in docs {
             // Explicit markdown links to other documents.
             for target in markdown_targets(&doc.content) {
-                if let Some(dst) = resolve_doc_target(&target, &doc.path, &by_path, &by_name) {
+                if let Some(dst) =
+                    resolve_doc_target(&target, &doc.path, &by_path, &by_suffix, &by_name)
+                {
                     add_edge(&doc.id, &dst, REL_LINKS_TO)?;
                 } else if let Some(dst) = pending_target(&target) {
                     add_edge(&doc.id, &dst, "pending_reference")?;
@@ -368,8 +398,16 @@ mod tests {
         s.sync_document_graph(&[readme, guide], true).unwrap();
 
         assert!(s.doc_node_exists("d1").unwrap());
-        assert!(s.traverse("d1", 1, Some(REL_LINKS_TO)).unwrap().iter().any(|(l, _)| l == "d2"));
-        assert!(s.traverse("d1", 1, None).unwrap().iter().any(|(l, _)| l == "deploy_guideline_v2"));
+        assert!(s
+            .traverse("d1", 1, Some(REL_LINKS_TO))
+            .unwrap()
+            .iter()
+            .any(|(l, _)| l == "d2"));
+        assert!(s
+            .traverse("d1", 1, None)
+            .unwrap()
+            .iter()
+            .any(|(l, _)| l == "deploy_guideline_v2"));
         assert!(s
             .traverse("deploy_guideline_v2", 1, Some(REL_MENTIONS))
             .unwrap()

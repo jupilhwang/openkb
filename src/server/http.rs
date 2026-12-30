@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use rmcp::schemars::schema_for;
 use serde_json::{json, Value};
@@ -65,9 +65,9 @@ pub fn daemon_status(path: &Path) -> String {
         Some((pid, port)) if process_alive(pid) => {
             format!("openkb http server running (pid {pid}, port {port})")
         }
-        Some((pid, port)) => format!(
-            "openkb http server not running (stale pidfile: pid {pid}, port {port})"
-        ),
+        Some((pid, port)) => {
+            format!("openkb http server not running (stale pidfile: pid {pid}, port {port})")
+        }
         None => "openkb http server not running".to_string(),
     }
 }
@@ -132,6 +132,9 @@ pub async fn serve_http_listener(
     }
 }
 
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
 async fn handle_connection(mut stream: TcpStream, server: McpServer, sessions: Sessions) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -144,7 +147,14 @@ async fn handle_connection(mut stream: TcpStream, server: McpServer, sessions: S
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos + 4;
         }
-        if buf.len() > 1024 * 1024 {
+        if buf.len() > MAX_HEADER_BYTES {
+            let response = json_response(
+                431,
+                "Request Header Fields Too Large",
+                &json!({"status":"error","error":"request headers too large"}).to_string(),
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
             return;
         }
     };
@@ -166,6 +176,16 @@ async fn handle_connection(mut stream: TcpStream, server: McpServer, sessions: S
             }
             headers.insert(key, value);
         }
+    }
+    if content_length > MAX_BODY_BYTES {
+        let response = json_response(
+            413,
+            "Payload Too Large",
+            &json!({"status":"error","error":"request body too large"}).to_string(),
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        return;
     }
     while buf.len() < header_end + content_length {
         match stream.read(&mut tmp).await {
@@ -313,7 +333,11 @@ async fn route(
         ("POST", "/search") => match serde_json::from_slice::<SearchParams>(body) {
             Ok(params) => {
                 let result = server.handle_search(params).await;
-                json_response(200, "OK", &json!({"status": "ok", "result": result}).to_string())
+                json_response(
+                    200,
+                    "OK",
+                    &json!({"status": "ok", "result": result}).to_string(),
+                )
             }
             Err(e) => json_response(
                 400,
@@ -330,7 +354,9 @@ async fn route(
                     expand: None,
                     limit: v.get("limit").and_then(|x| x.as_i64()),
                     doc_id: None,
-                    tags: v.get("tags").and_then(|x| serde_json::from_value(x.clone()).ok()),
+                    tags: v
+                        .get("tags")
+                        .and_then(|x| serde_json::from_value(x.clone()).ok()),
                     min_importance: v.get("min_importance").and_then(|x| x.as_f64()),
                     max_age_days: v.get("max_age_days").and_then(|x| x.as_i64()),
                     decay_aware: v.get("decay_aware").and_then(|x| x.as_bool()),
@@ -338,7 +364,11 @@ async fn route(
                     project: v.get("project").and_then(|x| x.as_str()).map(String::from),
                 };
                 let result = server.handle_search(params).await;
-                json_response(200, "OK", &json!({"status": "ok", "result": result}).to_string())
+                json_response(
+                    200,
+                    "OK",
+                    &json!({"status": "ok", "result": result}).to_string(),
+                )
             }
             Err(e) => json_response(
                 400,
@@ -357,8 +387,13 @@ async fn route(
                     query: None,
                     source: v.get("source").and_then(|x| x.as_str()).map(String::from),
                     to: v.get("to").and_then(|x| x.as_str()).map(String::from),
-                    description: v.get("description").and_then(|x| x.as_str()).map(String::from),
-                    tags: v.get("tags").and_then(|x| serde_json::from_value(x.clone()).ok()),
+                    description: v
+                        .get("description")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    tags: v
+                        .get("tags")
+                        .and_then(|x| serde_json::from_value(x.clone()).ok()),
                     site: v.get("site").and_then(|x| x.as_bool()),
                     watch_interval: v.get("watch_interval").and_then(|x| x.as_f64()),
                     max_depth: None,
@@ -367,9 +402,15 @@ async fn route(
                     peer_id: None,
                     namespace: None,
                     depth: v.get("depth").and_then(|x| x.as_u64()).map(|x| x as u32),
-                    max_pages: v.get("max_pages").and_then(|x| x.as_u64()).map(|x| x as usize),
+                    max_pages: v
+                        .get("max_pages")
+                        .and_then(|x| x.as_u64())
+                        .map(|x| x as usize),
                     delay_ms: v.get("delay_ms").and_then(|x| x.as_u64()),
-                    same_prefix: v.get("same_prefix").and_then(|x| x.as_str()).map(String::from),
+                    same_prefix: v
+                        .get("same_prefix")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
                     sitemap: v.get("sitemap").and_then(|x| x.as_bool()),
                     table: v.get("table").and_then(|x| x.as_str()).map(String::from),
                     url_env: v.get("url_env").and_then(|x| x.as_str()).map(String::from),
@@ -387,7 +428,12 @@ async fn route(
                 let is_error = result.starts_with('❌');
                 let status = if is_error { 400 } else { 200 };
                 let reason = if is_error { "Bad Request" } else { "OK" };
-                json_response(status, reason, &json!({"status": if is_error {"error"} else {"ok"}, "result": result}).to_string())
+                json_response(
+                    status,
+                    reason,
+                    &json!({"status": if is_error {"error"} else {"ok"}, "result": result})
+                        .to_string(),
+                )
             }
             Err(e) => json_response(
                 400,
@@ -466,9 +512,8 @@ async fn post_mcp(
         .get("accept")
         .map(|s| s.to_lowercase())
         .unwrap_or_else(|| "*/*".to_string());
-    let allow_json = accept.is_empty()
-        || accept.contains("application/json")
-        || accept.contains("*/*");
+    let allow_json =
+        accept.is_empty() || accept.contains("application/json") || accept.contains("*/*");
     let allow_sse = accept.contains("text/event-stream") || accept.contains("*/*");
     if !allow_json && !allow_sse {
         return json_response(
@@ -728,9 +773,18 @@ async fn call_tool(server: &McpServer, req: &Value) -> Result<Value, (i32, Strin
         }
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
+    let is_error = text.starts_with('❌')
+        || serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "error")
+            })
+            .unwrap_or(false);
     Ok(json!({
         "content": [{"type": "text", "text": text}],
-        "isError": false
+        "isError": is_error
     }))
 }
 
@@ -802,8 +856,13 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("\"service\":\"openkb\""), "body: {body}");
 
-        let (status, body) =
-            http_call(addr, "POST", "/search", r#"{"query":"hello","collection":"memory"}"#).await;
+        let (status, body) = http_call(
+            addr,
+            "POST",
+            "/search",
+            r#"{"query":"hello","collection":"memory"}"#,
+        )
+        .await;
         assert_eq!(status, 200, "body: {body}");
         assert!(body.contains("No results"), "body: {body}");
 
@@ -852,7 +911,10 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("serve-http.pid");
         assert!(daemon_status(&path).contains("not running"));
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         write_pid_file(&path, child.id(), 7777).unwrap();
         assert_eq!(read_pid_file(&path), Some((child.id(), 7777)));
         assert!(daemon_status(&path).contains("running"));
@@ -872,8 +934,13 @@ mod tests {
             let _ = serve_http_listener(state, listener, addr.port(), None).await;
         });
 
-        let (status, body) =
-            http_call(addr, "POST", "/openkb/search", r#"{"query":"hello","mode":"bm25"}"#).await;
+        let (status, body) = http_call(
+            addr,
+            "POST",
+            "/openkb/search",
+            r#"{"query":"hello","mode":"bm25"}"#,
+        )
+        .await;
         assert_eq!(status, 200, "body: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "ok");
@@ -904,7 +971,6 @@ mod tests {
         assert!(body.contains("\"openkb_get\""), "body: {body}");
         assert!(body.contains("\"openkb_memory\""), "body: {body}");
     }
-
 
     async fn http_request(
         addr: SocketAddr,
@@ -962,19 +1028,31 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200, "body: {body}");
-        assert!(headers.get("content-type").unwrap().contains("application/json"));
-        let sid = headers.get("mcp-session-id").expect("session id header").clone();
+        assert!(headers
+            .get("content-type")
+            .unwrap()
+            .contains("application/json"));
+        let sid = headers
+            .get("mcp-session-id")
+            .expect("session id header")
+            .clone();
         assert!(headers.get("mcp-protocol-version").unwrap() == "2025-03-26");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
-        assert!(v["result"]["instructions"].as_str().unwrap().contains("openkb_search"));
+        assert!(v["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("openkb_search"));
 
         let notify = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         let (status, _, _) = http_request(
             addr,
             "POST",
             "/mcp",
-            &[("Mcp-Session-Id", &sid), ("Accept", "application/json, text/event-stream")],
+            &[
+                ("Mcp-Session-Id", &sid),
+                ("Accept", "application/json, text/event-stream"),
+            ],
             notify,
         )
         .await;
@@ -1005,13 +1083,27 @@ mod tests {
         assert!(names.contains(&"openkb_query"));
 
         let old_init = r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"old","version":"1"}}}"#;
-        let (_, headers, body) = http_request(addr, "POST", "/mcp", &[("Accept", "application/json")], old_init).await;
+        let (_, headers, body) = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Accept", "application/json")],
+            old_init,
+        )
+        .await;
         assert!(headers.get("mcp-session-id").is_some());
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["result"]["protocolVersion"], "2024-11-05");
 
         let unknown_init = r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}"#;
-        let (_, _, body) = http_request(addr, "POST", "/mcp", &[("Accept", "application/json")], unknown_init).await;
+        let (_, _, body) = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Accept", "application/json")],
+            unknown_init,
+        )
+        .await;
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
 
@@ -1019,9 +1111,11 @@ mod tests {
         assert_eq!(status, 405);
         assert_eq!(headers.get("allow").unwrap(), "POST, DELETE");
 
-        let (status, _, _) = http_request(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid)], "").await;
+        let (status, _, _) =
+            http_request(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid)], "").await;
         assert_eq!(status, 204);
-        let (status, _, _) = http_request(addr, "POST", "/mcp", &[("Mcp-Session-Id", &sid)], list).await;
+        let (status, _, _) =
+            http_request(addr, "POST", "/mcp", &[("Mcp-Session-Id", &sid)], list).await;
         assert_eq!(status, 404);
         let (status, _, _) = http_request(addr, "DELETE", "/mcp", &[], "").await;
         assert_eq!(status, 400);
@@ -1038,23 +1132,56 @@ mod tests {
         });
 
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"sse","version":"1"}}}"#;
-        let (status, headers, body) = http_request(addr, "POST", "/mcp", &[("Accept", "text/event-stream")], init).await;
+        let (status, headers, body) = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Accept", "text/event-stream")],
+            init,
+        )
+        .await;
         assert_eq!(status, 200);
-        assert!(headers.get("content-type").unwrap().starts_with("text/event-stream"));
+        assert!(headers
+            .get("content-type")
+            .unwrap()
+            .starts_with("text/event-stream"));
         assert!(headers.get("mcp-session-id").is_some());
-        let data_line = body.lines().find(|l| l.starts_with("data: ")).expect("sse data line");
+        let data_line = body
+            .lines()
+            .find(|l| l.starts_with("data: "))
+            .expect("sse data line");
         let v: Value = serde_json::from_str(data_line.trim_start_matches("data: ")).unwrap();
         assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
 
-        let (status, _, _) = http_request(addr, "POST", "/mcp", &[("Accept", "text/plain")], init).await;
+        let (status, _, _) =
+            http_request(addr, "POST", "/mcp", &[("Accept", "text/plain")], init).await;
         assert_eq!(status, 406);
 
         let batch = r#"[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/list"}]"#;
-        let (status, _, body) = http_request(addr, "POST", "/mcp", &[("Accept", "application/json")], batch).await;
+        let (status, _, body) = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Accept", "application/json")],
+            batch,
+        )
+        .await;
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 2);
         assert_eq!(v[0]["id"], 2);
     }
 
+    #[tokio::test]
+    async fn mcp_tool_errors_are_marked_is_error() {
+        let (_dir, server) = test_server();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "memory", "arguments": {"action": "not-an-action"}}
+        });
+        let outcome = call_tool(&server, &req).await.unwrap();
+        assert_eq!(outcome["isError"], true);
+    }
 }

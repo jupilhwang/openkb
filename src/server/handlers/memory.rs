@@ -9,15 +9,21 @@ use chrono::DateTime;
 use crate::ctx_resume::{self, ResumeRequest};
 use crate::memory_blocks::trace::{ReasoningTrace, TRACE_TYPE};
 use crate::memory_blocks::{
-    lexical_scores, BlockUpdates, ListFilters, MemoryBlock,
-    WriteOutcome, REL_SUPERSEDED_BY,
+    lexical_scores, BlockUpdates, ListFilters, MemoryBlock, WriteOutcome, REL_SUPERSEDED_BY,
 };
 use crate::types::{CONSOLIDATION_DECAY_THRESHOLD, CONSOLIDATION_SIMILARITY_THRESHOLD};
 
 use super::super::format::{format_memory_block, format_related_to, preview, status};
 use super::super::params::MemoryParams;
 use super::super::McpServer;
-use super::search::MemorySearchParams;
+use super::search::{apply_decay_scoring, MemorySearchParams};
+
+fn memory_limit(value: i64) -> Result<i32, String> {
+    if value <= 0 {
+        return Err("limit must be a positive number of characters".to_string());
+    }
+    i32::try_from(value).map_err(|_| "limit exceeds the supported character range".to_string())
+}
 
 impl McpServer {
     /// Handle the memory tool.
@@ -66,8 +72,7 @@ impl McpServer {
             Ok(Some(block)) => {
                 let _ = store.increment_frequency(label);
                 let ro_flag = if block.read_only { " [read-only]" } else { "" };
-                let mut lines =
-                    vec![format!("### {} [{}]{}", block.label, block.scope, ro_flag)];
+                let mut lines = vec![format!("### {} [{}]{}", block.label, block.scope, ro_flag)];
                 if block.archived {
                     lines.push(format!(
                         "⚠️ **This block is archived.** \
@@ -108,7 +113,7 @@ impl McpServer {
                 }
                 lines.push(format!(
                     "**Size**: {}/{} chars",
-                    block.content.len(),
+                    block.content.chars().count(),
                     block.limit
                 ));
                 lines.push(String::new());
@@ -119,11 +124,7 @@ impl McpServer {
                 });
                 lines.join("\n")
             }
-            Ok(None) => status(
-                "❌",
-                "Error",
-                &format!("memory block not found: '{label}'"),
-            ),
+            Ok(None) => status("❌", "Error", &format!("memory block not found: '{label}'")),
             Err(e) => status("❌", "Error", &e.to_string()),
         }
     }
@@ -161,7 +162,10 @@ impl McpServer {
         };
 
         if let Some(limit) = params.limit {
-            block.limit = limit as i32;
+            block.limit = match memory_limit(limit) {
+                Ok(v) => v,
+                Err(e) => return status("❌", "Error", &e),
+            };
         }
 
         // Resolution + dedup happen here, on write, so duplicates are never created.
@@ -182,7 +186,10 @@ impl McpServer {
                     Some(p) if !p.is_empty() => format!(", project={p}"),
                     _ => String::new(),
                 };
-                let content_len = saved.as_ref().map(|b| b.content.len()).unwrap_or(0);
+                let content_len = saved
+                    .as_ref()
+                    .map(|b| b.content.chars().count())
+                    .unwrap_or(0);
                 let limit_val = saved.as_ref().map(|b| b.limit).unwrap_or(block.limit);
                 let mut msg = status(
                     "✅",
@@ -243,10 +250,7 @@ impl McpServer {
             // Cache the stored content: long blocks are truncated to their limit.
             if let (Some(v), true) = (
                 block_vec,
-                matches!(
-                    outcome,
-                    WriteOutcome::Created | WriteOutcome::Review { .. }
-                ),
+                matches!(outcome, WriteOutcome::Created | WriteOutcome::Review { .. }),
             ) {
                 if let Ok(Some(saved)) = store.get_block(&block.label) {
                     let _ = store.cache_embeddings(
@@ -302,8 +306,13 @@ impl McpServer {
             &cfg.embedding_model,
         )
         .with_api_key(crate::config::resolve_api_key(&cfg.embedding_base_url));
-        match client.embed(vec![saved.content.clone()]).await {
-            Ok(mut embs) if !embs.is_empty() && !embs[0].is_empty() => {
+        let embedded = tokio::time::timeout(
+            std::time::Duration::from_secs(self.state.dedup.embed_timeout_secs.max(1)),
+            client.embed(vec![saved.content.clone()]),
+        )
+        .await;
+        match embedded {
+            Ok(Ok(mut embs)) if !embs.is_empty() && !embs[0].is_empty() => {
                 let v = embs.remove(0);
                 let store = self.state.memory_store.lock().await;
                 let _ = store.cache_embeddings(
@@ -361,7 +370,10 @@ impl McpServer {
             .map(|t| t.is_some_and(|until| until > std::time::Instant::now()))
             .unwrap_or(false);
         if backing_off {
-            return (Self::lexical_off_thread(block, candidates, floor).await, None);
+            return (
+                Self::lexical_off_thread(block, candidates, floor).await,
+                None,
+            );
         }
 
         let deadline =
@@ -435,9 +447,12 @@ impl McpServer {
                 let scores = candidates
                     .iter()
                     .filter_map(|c| {
-                        vectors
-                            .get(&c.label)
-                            .map(|v| (c.label.clone(), crate::vector_store::cosine_similarity(&bv, v)))
+                        vectors.get(&c.label).map(|v| {
+                            (
+                                c.label.clone(),
+                                crate::vector_store::cosine_similarity(&bv, v),
+                            )
+                        })
                     })
                     .collect();
                 (scores, Some(bv))
@@ -466,7 +481,11 @@ impl McpServer {
         }
         let store = self.state.memory_store.lock().await;
         match store.supersede(&old, &new) {
-            Ok(()) => status("✅", "Superseded", &format!("'{old}' archived, replaced by '{new}'")),
+            Ok(()) => status(
+                "✅",
+                "Superseded",
+                &format!("'{old}' archived, replaced by '{new}'"),
+            ),
             Err(e) => status("❌", "Error", &e.to_string()),
         }
     }
@@ -491,7 +510,11 @@ impl McpServer {
         }
         let store = self.state.memory_store.lock().await;
         match store.dismiss_duplicate(&a, &b) {
-            Ok(()) => status("✅", "Dismissed", &format!("'{a}' and '{b}' will not be flagged again")),
+            Ok(()) => status(
+                "✅",
+                "Dismissed",
+                &format!("'{a}' and '{b}' will not be flagged again"),
+            ),
             Err(e) => status("❌", "Error", &e.to_string()),
         }
     }
@@ -545,7 +568,13 @@ impl McpServer {
         };
 
         match store.list_blocks(&filters) {
-            Ok(blocks) => {
+            Ok(mut blocks) => {
+                if let Some(min) = params.min_importance {
+                    blocks.retain(|b| b.importance >= min);
+                }
+                if params.decay_aware.unwrap_or(false) {
+                    apply_decay_scoring(&mut blocks);
+                }
                 if blocks.is_empty() {
                     let mut filter_info = format!("scope={scope}");
                     if let Some(ref p) = params.project {
@@ -601,16 +630,12 @@ impl McpServer {
             let existing = match store.get_block(&label) {
                 Ok(Some(b)) => b,
                 Ok(None) => {
-                    return status(
-                        "❌",
-                        "Error",
-                        &format!("memory block not found: '{label}'"),
-                    )
+                    return status("❌", "Error", &format!("memory block not found: '{label}'"))
                 }
                 Err(e) => return status("❌", "Error", &e.to_string()),
             };
 
-            let combined = format!("{}{}", existing.content, new_content);
+            let combined = format!("{}\n{}", existing.content, new_content);
             let scope = match params.scope.as_deref() {
                 Some(s) if s != "all" => s.to_string(),
                 _ => existing.scope.clone(),
@@ -623,7 +648,10 @@ impl McpServer {
                 block.description = desc.clone();
             }
             if let Some(limit) = params.limit {
-                block.limit = limit as i32;
+                block.limit = match memory_limit(limit) {
+                    Ok(v) => v,
+                    Err(e) => return status("❌", "Error", &e),
+                };
             }
             if let Some(ref tags) = params.tags {
                 block.tags = tags.clone();
@@ -636,6 +664,9 @@ impl McpServer {
             }
             if let Some(ref v) = params.outcome {
                 block.outcome = Some(v.clone());
+            }
+            if let Some(v) = params.importance {
+                block.importance = v;
             }
 
             match store.set_block(&block) {
@@ -653,7 +684,7 @@ impl McpServer {
                             block.label,
                             block.scope,
                             proj_info,
-                            block.content.len(),
+                            block.content.chars().count(),
                             block.limit
                         ),
                     )
@@ -674,26 +705,33 @@ impl McpServer {
                     params.project.map(Some)
                 },
                 description: params.description.clone(),
-                limit: params.limit.map(|l| l as i32),
+                limit: match params.limit {
+                    Some(v) => match memory_limit(v) {
+                        Ok(limit) => Some(limit),
+                        Err(e) => return status("❌", "Error", &e),
+                    },
+                    None => None,
+                },
                 tags: params.tags.clone(),
                 prediction: params.prediction.clone(),
                 verify_by: params.verify_by.clone(),
                 outcome: params.outcome.clone(),
+                importance: params.importance,
             };
 
             match store.update_block(&label, &updates) {
                 Ok(()) => {
                     let block = store.get_block(&label).ok().flatten();
-                    let scope = block
-                        .as_ref()
-                        .map(|b| b.scope.as_str())
-                        .unwrap_or("global");
+                    let scope = block.as_ref().map(|b| b.scope.as_str()).unwrap_or("global");
                     let proj_info = block
                         .as_ref()
                         .and_then(|b| b.project.as_ref())
                         .map(|p| format!(", project={p}"))
                         .unwrap_or_default();
-                    let content_len = block.as_ref().map(|b| b.content.len()).unwrap_or(0);
+                    let content_len = block
+                        .as_ref()
+                        .map(|b| b.content.chars().count())
+                        .unwrap_or(0);
                     let limit_val = block.as_ref().map(|b| b.limit).unwrap_or(5000);
                     status(
                         "✅",
@@ -726,7 +764,10 @@ impl McpServer {
         match store.replace_content(label, old_str, new_str) {
             Ok(()) => {
                 let block = store.get_block(label).ok().flatten();
-                let content_len = block.as_ref().map(|b| b.content.len()).unwrap_or(0);
+                let content_len = block
+                    .as_ref()
+                    .map(|b| b.content.chars().count())
+                    .unwrap_or(0);
                 let limit_val = block.as_ref().map(|b| b.limit).unwrap_or(5000);
                 status(
                     "✅",
@@ -746,14 +787,16 @@ impl McpServer {
             true,
         ) {
             Ok(result) => {
-                let lines = [status("✅", "Consolidation complete", ""),
+                let lines = [
+                    status("✅", "Consolidation complete", ""),
                     format!("**Evaluated**: {} blocks", result.total_evaluated),
                     format!("**Archived**: {} blocks", result.archived_count),
                     format!("**Dedup archived**: {} blocks", result.dedup_archived_count),
                     format!("**Merged**: {} blocks", result.merge_count),
                     format!("**Purged**: {} blocks", result.purged_count),
                     format!("**Flagged for review**: {} pairs", result.review_flagged),
-                    format!("**Decay threshold**: {}", result.decay_threshold)];
+                    format!("**Decay threshold**: {}", result.decay_threshold),
+                ];
                 lines.join("\n")
             }
             Err(e) => status("❌", "Error", &e.to_string()),
@@ -807,8 +850,10 @@ impl McpServer {
                         &format!("'{label}' has no relationships"),
                     );
                 }
-                let mut lines =
-                    vec![format!("### Related to '{label}' ({} connections)", related.len())];
+                let mut lines = vec![format!(
+                    "### Related to '{label}' ({} connections)",
+                    related.len()
+                )];
                 for r in &related {
                     let direction = if r.direction == "outgoing" {
                         "→"
@@ -843,11 +888,7 @@ impl McpServer {
                         "Already active",
                         &format!("memory block '{label}' is not archived"),
                     ),
-                    _ => status(
-                        "❌",
-                        "Error",
-                        &format!("memory block not found: '{label}'"),
-                    ),
+                    _ => status("❌", "Error", &format!("memory block not found: '{label}'")),
                 }
             }
             Err(e) => status("❌", "Error", &e.to_string()),
@@ -855,7 +896,12 @@ impl McpServer {
     }
 
     async fn memory_recall(&self, params: MemoryParams) -> String {
-        let valid_triggers = ["session_start", "before_task", "before_delegate", "on_failure"];
+        let valid_triggers = [
+            "session_start",
+            "before_task",
+            "before_delegate",
+            "on_failure",
+        ];
 
         // Resolve trigger
         let effective_trigger = if let Some(ref t) = params.trigger {
@@ -912,15 +958,16 @@ impl McpServer {
                         lines.push(format!("\n## {section} ({})", blocks.len()));
                         for b in blocks.iter().take(5) {
                             // Traces lead with [ok]/[FAILED]; raw JSON would cut off the outcome.
-                            let shown = match (b.memory_type == TRACE_TYPE, ReasoningTrace::parse(&b.content)) {
+                            let shown = match (
+                                b.memory_type == TRACE_TYPE,
+                                ReasoningTrace::parse(&b.content),
+                            ) {
                                 (true, Ok(t)) => preview(&t.summary(), 160),
                                 _ => preview(&b.content, 100),
                             };
                             lines.push(format!(
                                 "- **{}** (imp={:.2}): {}",
-                                b.label,
-                                b.importance,
-                                shown
+                                b.label, b.importance, shown
                             ));
                         }
                     }
@@ -942,15 +989,15 @@ impl McpServer {
 
             let k = params.k.unwrap_or(10).clamp(1, 100);
 
-            let since = params.since.and_then(|s| {
-                match DateTime::parse_from_rfc3339(&s) {
+            let since = params
+                .since
+                .and_then(|s| match DateTime::parse_from_rfc3339(&s) {
                     Ok(dt) => Some(dt.with_timezone(&chrono::Utc)),
                     Err(_) => {
                         eprintln!("[openkb] Invalid 'since' datetime (ignored): {s}");
                         None
                     }
-                }
-            });
+                });
 
             let req = ResumeRequest {
                 k: k as usize,
@@ -996,7 +1043,10 @@ impl McpServer {
             content,
             scope: "global".to_string(),
             project: params.project.clone(),
-            tags: params.tags.clone().unwrap_or_else(|| vec!["handoff".to_string()]),
+            tags: params
+                .tags
+                .clone()
+                .unwrap_or_else(|| vec!["handoff".to_string()]),
             importance: params.importance.unwrap_or(0.6),
             related_to: params.related_to.clone().unwrap_or_default(),
             memory_type: "handoff".to_string(),
@@ -1012,7 +1062,7 @@ impl McpServer {
                 &format!(
                     "'{}' (type=handoff, {} chars)",
                     label,
-                    block.content.len()
+                    block.content.chars().count()
                 ),
             ),
             Err(e) => status("❌", "Error", &e.to_string()),
@@ -1066,7 +1116,7 @@ impl McpServer {
                         "'{}' (type=analysis, durability={}, {} chars)",
                         label,
                         dur,
-                        content.len()
+                        content.chars().count()
                     ),
                 );
                 if let WriteOutcome::Review { with, score } = outcome {
@@ -1115,11 +1165,7 @@ impl McpServer {
                     Err(e) => status("❌", "Error", &e.to_string()),
                 }
             }
-            Ok(None) => status(
-                "❌",
-                "Error",
-                &format!("memory block not found: '{label}'"),
-            ),
+            Ok(None) => status("❌", "Error", &format!("memory block not found: '{label}'")),
             Err(e) => status("❌", "Error", &e.to_string()),
         }
     }

@@ -48,7 +48,9 @@ pub use types::{
 };
 
 pub use consolidation::AutoPromoteResult;
-pub use dedup::{canonical_key, lexical_score, lexical_scores, DedupConfig, DedupThresholds, WriteOutcome};
+pub use dedup::{
+    canonical_key, lexical_score, lexical_scores, DedupConfig, DedupThresholds, WriteOutcome,
+};
 pub use graph::{REL_NOT_DUPLICATE, REL_POSSIBLE_DUPLICATE, REL_SUPERSEDED_BY};
 pub use trace::ReasoningTrace;
 
@@ -73,8 +75,9 @@ pub struct MemoryBlockStore {
     pub(crate) max_bytes: usize,
     pub(crate) purge_grace_days: u64,
     /// Timestamp (ms since epoch) of the last Wiki index rebuild.
-    /// Used to debounce index updates: skips rebuild if within 5s of last.
     last_index_update_at: Cell<u64>,
+    /// A debounced Wiki write still needs to be flushed before the index is read.
+    wiki_index_dirty: Cell<bool>,
 }
 
 impl MemoryBlockStore {
@@ -93,6 +96,7 @@ impl MemoryBlockStore {
             max_bytes: MEMORY_MAX_BYTES_DEFAULT,
             purge_grace_days: MEMORY_PURGE_GRACE_DAYS_DEFAULT,
             last_index_update_at: Cell::new(0),
+            wiki_index_dirty: Cell::new(false),
         };
         store.init_tables()?;
         store.run_migrations()?;
@@ -108,6 +112,7 @@ impl MemoryBlockStore {
             max_bytes: MEMORY_MAX_BYTES_DEFAULT,
             purge_grace_days: MEMORY_PURGE_GRACE_DAYS_DEFAULT,
             last_index_update_at: Cell::new(0),
+            wiki_index_dirty: Cell::new(false),
         };
         store.init_tables()?;
         store.run_migrations()?;
@@ -128,12 +133,36 @@ impl MemoryBlockStore {
     }
 
     fn run_migrations(&self) -> Result<()> {
+        let existing: std::collections::HashSet<String> = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(memory_blocks)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
         for (col_name, col_def) in schema::MIGRATION_COLUMNS {
+            if existing.contains(*col_name) {
+                continue;
+            }
             let sql = format!("ALTER TABLE memory_blocks ADD COLUMN {col_name} {col_def}");
-            // Ignore "duplicate column" errors
-            let _ = self.conn.execute_batch(&sql);
+            if let Err(e) = self.conn.execute_batch(&sql) {
+                // Another process may add the same column between startup checks.
+                if !e.to_string().contains("duplicate column name") {
+                    return Err(e.into());
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Apply configured capacity and retention limits.
+    pub fn configure_limits(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        purge_grace_days: u64,
+    ) {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self.purge_grace_days = purge_grace_days;
     }
 
     /// Override capacity limits (for testing).
@@ -206,7 +235,10 @@ mod tests {
     #[test]
     fn set_wiki_block_creates_index() {
         let store = make_store();
-        let page = make_block("Wiki/ErrorPattern/Test", "test content for error pattern wiki page");
+        let page = make_block(
+            "Wiki/ErrorPattern/Test",
+            "test content for error pattern wiki page",
+        );
         store.set_block(&page).unwrap();
 
         let index = store.get_block("Wiki/Index").unwrap();
@@ -640,7 +672,10 @@ mod tests {
         }
         let pack = store.recall("session_start", None).unwrap();
         let labels: Vec<&str> = pack["snapshots"].iter().map(|b| b.label.as_str()).collect();
-        assert_eq!(labels, ["Session_p_zzzz", "Session_p_mmmm", "Session_p_aaaa"]);
+        assert_eq!(
+            labels,
+            ["Session_p_zzzz", "Session_p_mmmm", "Session_p_aaaa"]
+        );
     }
 
     #[test]
@@ -831,11 +866,7 @@ mod tests {
     #[test]
     fn similarity_thresholded_early_exit_on_length_gap() {
         // |len diff| = 37 > (1 - 0.8) * 38 = 7.6 → can never reach 0.8 → must return 0
-        let ratio = similarity_ratio_thresholded(
-            "a",
-            "a very long string that differs a lot",
-            0.8,
-        );
+        let ratio = similarity_ratio_thresholded("a", "a very long string that differs a lot", 0.8);
         assert_eq!(ratio, 0.0);
     }
 
@@ -1013,9 +1044,10 @@ mod tests {
         store.set_block(&page).unwrap();
 
         let my_page = store.get_block("Wiki/SamePage").unwrap().unwrap();
-        let self_ref = my_page.related_to.iter().any(|r| {
-            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/SamePage")
-        });
+        let self_ref = my_page
+            .related_to
+            .iter()
+            .any(|r| r.get("label").and_then(|v| v.as_str()) == Some("Wiki/SamePage"));
         assert!(!self_ref, "Self reference should be skipped");
     }
 
@@ -1059,10 +1091,14 @@ mod tests {
         store.set_block(&page).unwrap();
 
         let my_page = store.get_block("Wiki/MyPage").unwrap().unwrap();
-        let has_link = my_page.related_to.iter().any(|r| {
-            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/OtherPage")
-        });
-        assert!(has_link, "Display text should still create correct link target");
+        let has_link = my_page
+            .related_to
+            .iter()
+            .any(|r| r.get("label").and_then(|v| v.as_str()) == Some("Wiki/OtherPage"));
+        assert!(
+            has_link,
+            "Display text should still create correct link target"
+        );
     }
 
     #[test]
@@ -1096,14 +1132,21 @@ mod tests {
 
         // NonExistent doesn't exist, but MyPage should still have its related_to set
         let my_page = store.get_block("Wiki/MyPage").unwrap().unwrap();
-        let has_link = my_page.related_to.iter().any(|r| {
-            r.get("label").and_then(|v| v.as_str()) == Some("Wiki/NonExistent")
-        });
-        assert!(has_link, "Link to non-existent target should still be recorded");
+        let has_link = my_page
+            .related_to
+            .iter()
+            .any(|r| r.get("label").and_then(|v| v.as_str()) == Some("Wiki/NonExistent"));
+        assert!(
+            has_link,
+            "Link to non-existent target should still be recorded"
+        );
 
         // But no backlink block should have been created
         let non_existent = store.get_block("Wiki/NonExistent").unwrap();
-        assert!(non_existent.is_none(), "Non-existent target should not be auto-created");
+        assert!(
+            non_existent.is_none(),
+            "Non-existent target should not be auto-created"
+        );
     }
 
     #[test]
@@ -1117,10 +1160,7 @@ mod tests {
 
         let got = store.get_block("prediction_1").unwrap().unwrap();
         assert_eq!(got.prediction.as_deref(), Some("latency drops"));
-        assert_eq!(
-            got.verify_by.as_deref(),
-            Some("2026-01-02T23:59:59+00:00")
-        );
+        assert_eq!(got.verify_by.as_deref(), Some("2026-01-02T23:59:59+00:00"));
         assert_eq!(got.outcome.as_deref(), Some("pending"));
     }
 
@@ -1194,5 +1234,32 @@ mod tests {
         let links = extract_wiki_links("[[Test]]");
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].0, "Wiki/Test");
+    }
+
+    #[test]
+    fn consolidation_does_not_archive_when_merge_would_truncate() {
+        let store = make_store();
+        let content = "Login failed because the token expired";
+        let mut survivor = make_block("ErrorPattern_001_login", content);
+        survivor.memory_type = "error-pattern".to_string();
+        survivor.importance = 0.9;
+        survivor.limit = content.len() as i32;
+        let mut duplicate =
+            make_block("ErrorPattern_002_login", &format!("{content}\nretry later"));
+        duplicate.memory_type = "error-pattern".to_string();
+        duplicate.importance = 0.1;
+        store.set_block(&survivor).unwrap();
+        store.set_block(&duplicate).unwrap();
+
+        let result = store.consolidate(0.0, 0.8, true).unwrap();
+        assert_eq!(result.merge_count, 0);
+        assert!(store
+            .get_block(&survivor.label)
+            .unwrap()
+            .is_some_and(|b| !b.archived));
+        assert!(store
+            .get_block(&duplicate.label)
+            .unwrap()
+            .is_some_and(|b| !b.archived));
     }
 }

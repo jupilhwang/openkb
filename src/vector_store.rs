@@ -188,6 +188,16 @@ impl VectorStore {
         query_embedding: &[f32],
         limit: usize,
     ) -> Result<Vec<(String, f64)>> {
+        self.search_filtered(conn, query_embedding, limit, None)
+    }
+
+    pub fn search_filtered(
+        &self,
+        conn: &Connection,
+        query_embedding: &[f32],
+        limit: usize,
+        allowed: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<(String, f64)>> {
         let mut stmt =
             conn.prepare("SELECT doc_id, embedding FROM vec_embeddings WHERE model = ?1")?;
         let rows = stmt.query_map(rusqlite::params![self.model], |row| {
@@ -199,6 +209,9 @@ impl VectorStore {
         let mut scored: Vec<(String, f64)> = Vec::new();
         for row in rows {
             let (doc_id, blob) = row?;
+            if allowed.is_some_and(|a| !a.contains(&doc_id)) {
+                continue;
+            }
             let embedding = deserialize_embedding(&blob);
             let sim = cosine_similarity(query_embedding, &embedding);
             scored.push((doc_id, sim));

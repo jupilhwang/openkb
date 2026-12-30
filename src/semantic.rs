@@ -6,7 +6,9 @@
 use std::time::Duration;
 
 use crate::error::{OpenkbError, Result};
-use crate::types::{SearchResult, EMBEDDING_TIMEOUT_SECS, SEMANTIC_BATCH_SIZE, SEMANTIC_MAX_CONTENT_CHARS};
+use crate::types::{
+    SearchResult, EMBEDDING_TIMEOUT_SECS, SEMANTIC_BATCH_SIZE, SEMANTIC_MAX_CONTENT_CHARS,
+};
 use crate::vector_store::VectorStore;
 
 /// Trait for embedding clients, enabling test mocking.
@@ -75,9 +77,10 @@ impl EmbeddingClient for OllamaEmbeddingClient {
             )));
         }
 
-        let data: serde_json::Value = resp.json().await.map_err(|e| {
-            OpenkbError::Embedding(format!("Failed to parse response: {e}"))
-        })?;
+        let data: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| OpenkbError::Embedding(format!("Failed to parse response: {e}")))?;
 
         let embeddings = data["data"]
             .as_array()
@@ -184,7 +187,11 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
 
     /// Embed a single query string; returns None on failure.
     pub async fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
-        match self.client.embed(vec![format!("{}{query}", self.query_prefix)]).await {
+        match self
+            .client
+            .embed(vec![format!("{}{query}", self.query_prefix)])
+            .await
+        {
             Ok(embs) if !embs.is_empty() && !embs[0].is_empty() => Some(embs[0].clone()),
             Ok(_) => None,
             Err(e) => {
@@ -201,7 +208,19 @@ impl<C: EmbeddingClient> SemanticSearch<C> {
         query_emb: &[f32],
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
-        let results = self.store.search(conn, query_emb, limit)?;
+        self.search_with_embedding_filtered(conn, query_emb, limit, None)
+    }
+
+    pub fn search_with_embedding_filtered(
+        &self,
+        conn: &rusqlite::Connection,
+        query_emb: &[f32],
+        limit: usize,
+        allowed: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<SearchResult>> {
+        let results = self
+            .store
+            .search_filtered(conn, query_emb, limit, allowed)?;
         Ok(results
             .into_iter()
             .map(|(doc_id, similarity)| SearchResult {
@@ -307,11 +326,9 @@ mod tests {
 
     #[tokio::test]
     async fn embed_query_prepends_prefix_but_embed_batch_does_not() {
-        let search = SemanticSearch::new(
-            RecordingClient(Default::default()),
-            VectorStore::new("m"),
-        )
-        .with_query_prefix("task: search result | query: ");
+        let search =
+            SemanticSearch::new(RecordingClient(Default::default()), VectorStore::new("m"))
+                .with_query_prefix("task: search result | query: ");
         search.embed_query("삼성증권").await.unwrap();
         search.embed_batch(vec!["문서".to_string()]).await.unwrap();
         let seen = search.client.0.lock().unwrap().clone();
@@ -354,9 +371,7 @@ mod tests {
     #[tokio::test]
     async fn embedding_client_sends_bearer_auth_and_parses() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -388,9 +403,7 @@ mod tests {
     #[tokio::test]
     async fn embedding_client_errors_on_401() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -497,5 +510,4 @@ mod tests {
         let truncated = truncate_content(&emoji);
         assert!(truncated.len() <= SEMANTIC_MAX_CONTENT_CHARS);
     }
-
 }

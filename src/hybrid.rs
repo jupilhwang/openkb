@@ -10,7 +10,7 @@ use crate::fts5::FTS5Search;
 use crate::fuzzy::FuzzyCorrector;
 use crate::reranker::{blend_rerank_score, RerankPassage, Reranker};
 use crate::semantic::{OllamaEmbeddingClient, SemanticSearch};
-use crate::types::{Document, HybridResult, SearchResult, RRF_K, RERANK_TOP_N, SNIPPET_MAX_LEN};
+use crate::types::{Document, HybridResult, SearchResult, RERANK_TOP_N, RRF_K, SNIPPET_MAX_LEN};
 
 /// Hybrid search engine combining multiple search backends.
 pub struct HybridSearch {
@@ -50,11 +50,17 @@ impl HybridSearch {
         let results = self.execute_search(conn, query, limit, documents).await?;
         if results.is_empty() {
             if let Some(ref fuzzy) = self.fuzzy {
-                let terms: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+                let terms: Vec<String> = query
+                    .to_lowercase()
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
                 let corrected = fuzzy.correct_query(&terms);
                 let corrected_query = corrected.join(" ");
                 if corrected_query != query.to_lowercase() {
-                    return self.execute_search(conn, &corrected_query, limit, documents).await;
+                    return self
+                        .execute_search(conn, &corrected_query, limit, documents)
+                        .await;
                 }
             }
         }
@@ -70,18 +76,19 @@ impl HybridSearch {
         documents: &HashMap<String, Document>,
     ) -> Result<Vec<HybridResult>> {
         let n = (limit * 10).clamp(50, 200);
+        let allowed: std::collections::HashSet<String> = documents.keys().cloned().collect();
 
         // FTS5 search (synchronous, connection locked briefly)
         let fts5_results = {
             let db = conn.lock().await;
-            self.fts5.search(&db, query, n)?
+            self.fts5.search_filtered(&db, query, n, Some(&allowed))?
         };
 
         // BM25 search (synchronous)
         let bm25_results = match &self.bm25 {
             Some(bm25) => {
-                let tokens: Vec<String> = query.split_whitespace().map(String::from).collect();
-                bm25.search(&tokens, n)
+                let tokens = crate::tokenizer::tokenize(query);
+                bm25.search_filtered(&tokens, n, Some(&allowed))
             }
             None => Vec::new(),
         };
@@ -91,7 +98,7 @@ impl HybridSearch {
             Some(semantic) => match semantic.embed_query(query).await {
                 Some(emb) => {
                     let db = conn.lock().await;
-                    semantic.search_with_embedding(&db, &emb, n)?
+                    semantic.search_with_embedding_filtered(&db, &emb, n, Some(&allowed))?
                 }
                 None => Vec::new(),
             },
@@ -100,6 +107,7 @@ impl HybridSearch {
 
         // RRF fusion
         let mut fused = rrf_fusion(&bm25_results, &fts5_results, &semantic_results);
+        fused.retain(|r| documents.contains_key(&r.id));
 
         // Proximity boost
         let query_terms: Vec<&str> = query.split_whitespace().collect();
@@ -199,13 +207,22 @@ impl HybridSearch {
             expansion.vec.clone()
         };
 
+        let allowed: std::collections::HashSet<String> = documents.keys().cloned().collect();
         let mut bm25_lists: Vec<(String, Vec<SearchResult>, f64)> = Vec::new();
         if let Some(bm25) = &self.bm25 {
-            let tokens: Vec<String> = query.split_whitespace().map(String::from).collect();
-            bm25_lists.push(("original".to_string(), bm25.search(&tokens, n), original_weight));
+            let tokens = crate::tokenizer::tokenize(query);
+            bm25_lists.push((
+                "original".to_string(),
+                bm25.search_filtered(&tokens, n, Some(&allowed)),
+                original_weight,
+            ));
             for variant in &lex_variants {
-                let tokens: Vec<String> = variant.split_whitespace().map(String::from).collect();
-                bm25_lists.push((format!("lex: {variant}"), bm25.search(&tokens, n), 1.0));
+                let tokens = crate::tokenizer::tokenize(variant);
+                bm25_lists.push((
+                    format!("lex: {variant}"),
+                    bm25.search_filtered(&tokens, n, Some(&allowed)),
+                    1.0,
+                ));
             }
         }
 
@@ -213,14 +230,17 @@ impl HybridSearch {
         if let Some(semantic) = &self.semantic {
             if let Some(emb) = semantic.embed_query(query).await {
                 let db = conn.lock().await;
-                if let Ok(r) = semantic.search_with_embedding(&db, &emb, n) {
+                if let Ok(r) = semantic.search_with_embedding_filtered(&db, &emb, n, Some(&allowed))
+                {
                     semantic_lists.push(("original".to_string(), r, original_weight));
                 }
             }
             for variant in &vec_variants {
                 if let Some(emb) = semantic.embed_query(variant).await {
                     let db = conn.lock().await;
-                    if let Ok(r) = semantic.search_with_embedding(&db, &emb, n) {
+                    if let Ok(r) =
+                        semantic.search_with_embedding_filtered(&db, &emb, n, Some(&allowed))
+                    {
                         semantic_lists.push((format!("vec: {variant}"), r, 1.0));
                     }
                 }
@@ -228,7 +248,9 @@ impl HybridSearch {
             for h in &expansion.hyde {
                 if let Some(emb) = semantic.embed_query(h).await {
                     let db = conn.lock().await;
-                    if let Ok(r) = semantic.search_with_embedding(&db, &emb, n) {
+                    if let Ok(r) =
+                        semantic.search_with_embedding_filtered(&db, &emb, n, Some(&allowed))
+                    {
                         semantic_lists.push((format!("hyde: {}", truncate_label(h)), r, 1.0));
                     }
                 }
@@ -245,6 +267,7 @@ impl HybridSearch {
             .collect();
 
         let mut fused = rrf_fusion_expanded_labeled(&bm25_weighted, &semantic_weighted);
+        fused.retain(|r| documents.contains_key(&r.id));
 
         let query_terms: Vec<&str> = query.split_whitespace().collect();
         if query_terms.len() >= 2 && !fused.is_empty() {
@@ -331,8 +354,7 @@ pub fn rrf_fusion_expanded_labeled(
 
     for (label, list, weight) in bm25_lists {
         for (rank, r) in list.iter().enumerate() {
-            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
-                weight / (RRF_K + rank as f64 + 1.0);
+            *rrf_scores.entry(r.id.clone()).or_insert(0.0) += weight / (RRF_K + rank as f64 + 1.0);
             let entry = bm25_scores.entry(r.id.clone()).or_insert(r.score);
             if r.score > *entry {
                 *entry = r.score;
@@ -347,8 +369,7 @@ pub fn rrf_fusion_expanded_labeled(
     }
     for (label, list, weight) in semantic_lists {
         for (rank, r) in list.iter().enumerate() {
-            *rrf_scores.entry(r.id.clone()).or_insert(0.0) +=
-                weight / (RRF_K + rank as f64 + 1.0);
+            *rrf_scores.entry(r.id.clone()).or_insert(0.0) += weight / (RRF_K + rank as f64 + 1.0);
             let entry = semantic_scores.entry(r.id.clone()).or_insert(r.score);
             if r.score > *entry {
                 *entry = r.score;
@@ -410,7 +431,11 @@ fn apply_proximity_boost(
             }
         }
     }
-    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    results.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 }
 
 /// Find the smallest window in content containing all query terms.
@@ -424,11 +449,7 @@ fn find_min_span(content_lower: &str, terms: &[&str]) -> Option<usize> {
         if term_lower.is_empty() {
             continue;
         }
-        let advance = term_lower
-            .chars()
-            .next()
-            .map(char::len_utf8)
-            .unwrap_or(1);
+        let advance = term_lower.chars().next().map(char::len_utf8).unwrap_or(1);
         let mut pos_list = Vec::new();
         let mut start = 0usize;
         while start < content_lower.len() {
@@ -507,12 +528,32 @@ mod tests {
     #[test]
     fn rrf_fusion_combines_results() {
         let bm25 = vec![
-            SearchResult { id: "d1".into(), score: 10.0, content: String::new(), path: String::new() },
-            SearchResult { id: "d2".into(), score: 5.0, content: String::new(), path: String::new() },
+            SearchResult {
+                id: "d1".into(),
+                score: 10.0,
+                content: String::new(),
+                path: String::new(),
+            },
+            SearchResult {
+                id: "d2".into(),
+                score: 5.0,
+                content: String::new(),
+                path: String::new(),
+            },
         ];
         let fts5 = vec![
-            SearchResult { id: "d2".into(), score: 8.0, content: String::new(), path: String::new() },
-            SearchResult { id: "d3".into(), score: 3.0, content: String::new(), path: String::new() },
+            SearchResult {
+                id: "d2".into(),
+                score: 8.0,
+                content: String::new(),
+                path: String::new(),
+            },
+            SearchResult {
+                id: "d3".into(),
+                score: 3.0,
+                content: String::new(),
+                path: String::new(),
+            },
         ];
         let semantic = vec![];
 
@@ -527,15 +568,24 @@ mod tests {
 
     #[test]
     fn rrf_fusion_preserves_per_engine_scores() {
-        let bm25 = vec![
-            SearchResult { id: "d1".into(), score: 5.5, content: String::new(), path: String::new() },
-        ];
-        let fts5 = vec![
-            SearchResult { id: "d1".into(), score: 3.3, content: String::new(), path: String::new() },
-        ];
-        let semantic = vec![
-            SearchResult { id: "d1".into(), score: 0.9, content: String::new(), path: String::new() },
-        ];
+        let bm25 = vec![SearchResult {
+            id: "d1".into(),
+            score: 5.5,
+            content: String::new(),
+            path: String::new(),
+        }];
+        let fts5 = vec![SearchResult {
+            id: "d1".into(),
+            score: 3.3,
+            content: String::new(),
+            path: String::new(),
+        }];
+        let semantic = vec![SearchResult {
+            id: "d1".into(),
+            score: 0.9,
+            content: String::new(),
+            path: String::new(),
+        }];
 
         let fused = rrf_fusion(&bm25, &fts5, &semantic);
         assert_eq!(fused.len(), 1);
@@ -689,7 +739,8 @@ mod tests {
             "ko".to_string(),
             Document {
                 id: "ko".to_string(),
-                content: "메모리 시스템 오류 패턴에 대한 한국어 문서입니다. 메모리 시스템".to_string(),
+                content: "메모리 시스템 오류 패턴에 대한 한국어 문서입니다. 메모리 시스템"
+                    .to_string(),
                 path: "/docs/ko.md".to_string(),
                 modified_at: 0,
                 indexed_at: 0,
@@ -705,7 +756,11 @@ mod tests {
 
     #[test]
     fn extract_snippet_handles_korean_boundaries() {
-        let content = format!("{}메모리 시스템 오류 패턴{}", "가".repeat(200), "나".repeat(200));
+        let content = format!(
+            "{}메모리 시스템 오류 패턴{}",
+            "가".repeat(200),
+            "나".repeat(200)
+        );
         let snippet = extract_snippet(&content, "메모리", 30);
         assert!(snippet.is_char_boundary(0));
         assert!(snippet.len() <= 30);
@@ -713,5 +768,4 @@ mod tests {
         assert!(!fallback.is_empty());
         assert!(fallback.chars().count() <= 4);
     }
-
 }

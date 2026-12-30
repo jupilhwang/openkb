@@ -349,13 +349,13 @@ embed_backoff_secs = 30    # 실패·시간 초과 후 임베딩 서버를 건�
   병합 0.95는 거의 같은 글만 잡는다. 검토 0.75는 의역을 검토 큐로 보내고, 다른 사실은 새 블록으로 남긴다. 표본이 작아 다른 문서에서 다시 확인해야 한다.
 - **mentions는 휴리스틱이다.** label 무게가 12 이상이고 토큰이 정확히 일치할 때만 연결한다. 별칭이나 어형 변화는 잡지 못한다. 한글은 조사 때문에 경계를 느슨하게 보므로, 긴 한글 label이 더 긴 한글 단어 안에 들어 있으면 연결될 수 있다.
 - **mentions 검사 비용:** 최근 7일, 최대 200개 블록이 모든 label을 찾아 본다. 블록 수 상한(2000)에서는 괜찮지만 더 커지면 Aho-Corasick 한 번 훑기로 바꿔야 한다. consolidate가 store 락을 잡고 도는 동안 걸리는 시간이다.
-- **후보가 없는 쓰기의 벡터는 캐시하지 않는다.** 그 블록은 다음 쓰기에서 후보로 처음 임베딩된다 (미스 1건). 후보가 있었던 쓰기는 새 블록 벡터를 저장한다.
+- **후보 유무와 관계없이 새 블록 벡터를 캐시한다.** 임베딩 서버가 실패하면 backoff 동안 캐시를 건너뛰고 다음 쓰기에서 다시 시도한다.
 - **trace는 최신순 recall이다.** 작업 유사도로 고르지 않고, 검증된 `outcome`이 importance에 반영되지도 않는다.
 - **캐시 콜드 스타트:** 후보가 많은 상태에서 캐시가 비어 있으면 처음 몇 번의 쓰기는 5초 예산을 넘겨 일부 후보가 문자 유사도로 계산된다.
 
 ## 12. 검증
 
-- `cargo test`: 719개 통과. 이 변경으로 추가된 테스트는 `graph`(백링크, 탐색, 깨진 `related_to`, supersede, mentions), `dedup`(3단계, alias, 병합 보호, 설정 검증, dismiss), `trace`, `embedding_cache`, 서버 핸들러(병합, review, 동시 쓰기, distill, get, recall, dismiss)와 CLI에 걸쳐 있다.
+- `cargo test`: 전체 테스트 통과. 이 변경으로 추가된 테스트는 `graph`(백링크, 탐색, 깨진 `related_to`, supersede, mentions), `dedup`(3단계, alias, 병합 보호, 설정 검증, dismiss), `trace`, `embedding_cache`, 서버 핸들러(병합, review, 동시 쓰기, distill, get, recall, dismiss)와 CLI에 걸쳐 있다.
 - `dedup_lock`을 제거하면 동시 쓰기 테스트와 "후보가 있는 쓰기는 락을 기다린다" 테스트가 모두 실패하는 것을 확인했다. 락이 있을 때만 통과한다.
 - 락 없이 끝나는 경로(후보 없음)와 backoff 시작(연결할 수 없는 임베딩 주소)도 핸들러 테스트로 확인한다.
 - 코사인 경로는 테스트용 가짜 임베딩 서버(OpenAI 호환 HTTP, 같은 프로세스)로 확인한다. 단어가 전혀 달라도 벡터가 같으면 병합되는지, 새 블록 벡터가 저장되는지를 본다.
@@ -410,7 +410,7 @@ embed_backoff_secs = 30    # 실패·시간 초과 후 임베딩 서버를 건�
   - 문서 내용이 mention 규칙(whole-token, label weight ≥ 12)에 맞는 메모리 label/title을 언급하면 `mentions`
   - 메모리 내용이 문서 title/path를 언급하면 메모리→문서 `mentions`
 - 문서 id도 `get_related`, `backlink_count`, `traverse`에서 메모리 label과 동일하게 동작
-- 동기화 지점: `boot_index_core`/`load_docs_from_db`(전체 prune), `sync_vfs_index`, `system_index`, `reload_vfs_docs`
+- 동기화 지점: `boot_index_core`(leader만, 전체 prune), `sync_vfs_index`, `system_index`; `reload_vfs_docs`는 `sync_vfs_index`가 갱신한 그래프를 다시 쓰지 않는다
 
 ### 메모리 벡터 검색 (`src/server/handlers/search.rs`, `src/memory_search.rs`)
 - `memory_embeddings`를 dedup 캐시뿐 아니라 검색용 벡터로도 사용
