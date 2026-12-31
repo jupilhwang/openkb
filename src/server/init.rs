@@ -505,8 +505,8 @@ pub async fn sync_vfs_bundle(state: Arc<AppState>) -> anyhow::Result<usize> {
     let docs = crate::indexer::index_vfs_resources(&state.config.vfs_root);
     let resource_root = state.config.vfs_root.join("resources");
     let keep: std::collections::HashSet<String> = docs.iter().map(|d| d.id.clone()).collect();
-    let stale: Vec<String> = {
-        let mut doc_map = state.documents.lock().await;
+    let (stale, changed) = {
+        let doc_map = state.documents.lock().await;
         let stale: Vec<String> = doc_map
             .values()
             .filter(|d| {
@@ -514,22 +514,39 @@ pub async fn sync_vfs_bundle(state: Arc<AppState>) -> anyhow::Result<usize> {
             })
             .map(|d| d.id.clone())
             .collect();
-        for id in &stale {
-            doc_map.remove(id);
-        }
-        for doc in &docs {
-            doc_map.insert(doc.id.clone(), doc.clone());
-        }
-        stale
+        let changed: Vec<crate::types::Document> = docs
+            .iter()
+            .filter(|doc| {
+                doc_map.get(&doc.id).map_or(true, |old| {
+                    old.path != doc.path
+                        || old.modified_at != doc.modified_at
+                        || old.content_type != doc.content_type
+                        || old.content != doc.content
+                })
+            })
+            .cloned()
+            .collect();
+        (stale, changed)
     };
-    {
-        let mut bm25 = state.bm25_index.lock().await;
-        for id in stale {
-            bm25.remove_document(&id);
+    if !stale.is_empty() || !changed.is_empty() {
+        {
+            let mut bm25 = state.bm25_index.lock().await;
+            for id in &stale {
+                bm25.remove_document(id);
+            }
+            for doc in &changed {
+                let tokens = crate::tokenizer::tokenize(&doc.content);
+                bm25.add_document(&doc.id, &tokens);
+            }
         }
-        for doc in docs {
-            let tokens = crate::tokenizer::tokenize(&doc.content);
-            bm25.add_document(&doc.id, &tokens);
+        {
+            let mut doc_map = state.documents.lock().await;
+            for id in stale {
+                doc_map.remove(&id);
+            }
+            for doc in changed {
+                doc_map.insert(doc.id.clone(), doc);
+            }
         }
     }
     state.bm25_ready.store(true, Ordering::Release);
