@@ -177,10 +177,24 @@ impl MemoryBlockStore {
     /// edges (`links_to`, `references`, `mentions`). `prune_missing` removes
     /// doc nodes and edges for documents no longer in the provided full set.
     pub fn sync_document_graph(&self, docs: &[Document], prune_missing: bool) -> Result<usize> {
+        self.sync_document_graph_inner(docs, docs, prune_missing)
+    }
+
+    /// Incrementally update graph nodes/edges for changed documents only.
+    pub fn sync_document_graph_changed(&self, changed: &[Document]) -> Result<usize> {
+        self.sync_document_graph_inner(changed, changed, false)
+    }
+
+    fn sync_document_graph_inner(
+        &self,
+        upsert_docs: &[Document],
+        edge_docs: &[Document],
+        prune_missing: bool,
+    ) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
         let now = Utc::now().to_rfc3339();
 
-        for doc in docs {
+        for doc in upsert_docs {
             let title = doc_title(doc);
             tx.execute(
                 "INSERT INTO doc_nodes (doc_id, path, title, content_type, updated_at) \
@@ -193,7 +207,7 @@ impl MemoryBlockStore {
         }
 
         if prune_missing {
-            let keep: HashSet<&str> = docs.iter().map(|d| d.id.as_str()).collect();
+            let keep: HashSet<&str> = upsert_docs.iter().map(|d| d.id.as_str()).collect();
             let existing: Vec<String> = {
                 let mut stmt = tx.prepare("SELECT doc_id FROM doc_nodes")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -278,7 +292,7 @@ impl MemoryBlockStore {
             }
         }
 
-        for doc in docs {
+        for doc in edge_docs {
             tx.execute("DELETE FROM doc_edges WHERE src = ?1", params![doc.id])?;
         }
         tx.execute(
@@ -299,7 +313,7 @@ impl MemoryBlockStore {
             Ok(())
         };
 
-        for doc in docs {
+        for doc in edge_docs {
             // Explicit markdown links to other documents.
             for target in markdown_targets(&doc.content) {
                 if let Some(dst) =

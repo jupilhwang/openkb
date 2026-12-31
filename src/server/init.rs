@@ -387,13 +387,24 @@ pub async fn background_backfill(state: Arc<AppState>, prefer_db: bool) {
     }
 }
 
-/// Sync VFS resource documents into the FTS5/vector index (best-effort embeddings).
-pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
-    let docs = crate::indexer::index_vfs_resources(&config.vfs_root);
+/// Result of an incremental VFS sync.
+pub struct VfsSyncOutcome {
+    pub total: usize,
+    pub changed: Vec<crate::types::Document>,
+    pub stale: Vec<String>,
+}
+
+/// Sync changed VFS resource documents into FTS5/vector/graph (best-effort).
+async fn sync_vfs_index_details(config: &Config) -> anyhow::Result<VfsSyncOutcome> {
+    let metas = crate::indexer::scan_vfs_resource_metadata(&config.vfs_root);
     let Some(conn) = open_doc_db(&config.db_path, &config.embedding_model) else {
-        return Ok(0);
+        return Ok(VfsSyncOutcome {
+            total: metas.len(),
+            changed: Vec::new(),
+            stale: Vec::new(),
+        });
     };
-    let keep: std::collections::HashSet<&str> = docs.iter().map(|d| d.id.as_str()).collect();
+    let keep: std::collections::HashSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
     let resource_root = config.vfs_root.join("resources");
     let existing: Vec<(String, String, i64, String)> = conn
         .prepare("SELECT id, path, modified_at, content_type FROM documents")
@@ -422,22 +433,30 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
         })
         .map(|(id, _, _, _)| id)
         .collect();
-    let changed: Vec<crate::types::Document> = docs
+    let changed_metas: Vec<_> = metas
         .iter()
-        .filter(|doc| {
+        .filter(|meta| {
             metadata
-                .get(&doc.id)
+                .get(&meta.id)
                 .map(|(path, modified, content_type)| {
-                    path != &doc.path
-                        || *modified != doc.modified_at
-                        || content_type != &doc.content_type
+                    path != &meta.path
+                        || *modified != meta.modified_at
+                        || content_type != &meta.content_type
                 })
                 .unwrap_or(true)
         })
-        .cloned()
         .collect();
+    let changed: Vec<crate::types::Document> = changed_metas
+        .iter()
+        .filter_map(|meta| crate::indexer::load_vfs_resource_document(meta))
+        .collect();
+    let total = metas.len();
     if stale.is_empty() && changed.is_empty() {
-        return Ok(docs.len());
+        return Ok(VfsSyncOutcome {
+            total,
+            changed,
+            stale,
+        });
     }
     if !stale.is_empty() {
         if let Err(e) = delete_docs_from_db(&conn, &config.embedding_model, &stale) {
@@ -448,11 +467,15 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
     if let Ok(store) =
         crate::memory_blocks::MemoryBlockStore::new(&config.cache_dir.join("memory.sqlite"))
     {
-        if let Err(e) = store.remove_document_graph_nodes(&stale) {
-            eprintln!("[openkb] stale VFS graph delete failed: {e}");
+        if !stale.is_empty() {
+            if let Err(e) = store.remove_document_graph_nodes(&stale) {
+                eprintln!("[openkb] stale VFS graph delete failed: {e}");
+            }
         }
-        if let Err(e) = store.sync_document_graph(&docs, false) {
-            eprintln!("[openkb] document graph sync failed: {e}");
+        if !changed.is_empty() {
+            if let Err(e) = store.sync_document_graph_changed(&changed) {
+                eprintln!("[openkb] document graph sync failed: {e}");
+            }
         }
     }
     let key = crate::config::resolve_api_key(&config.embedding_base_url);
@@ -471,7 +494,7 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
         Ok(p) => p,
         Err(e) => {
             eprintln!("[openkb] embedding cache check failed: {e}");
-            return Ok(docs.len());
+            return Ok(VfsSyncOutcome { total, changed: changed.clone(), stale: stale.clone() });
         }
     };
     for chunk in pending.chunks(crate::types::SEMANTIC_BATCH_SIZE) {
@@ -480,7 +503,7 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("[openkb] embeddings skipped (service unavailable): {e}");
-                return Ok(docs.len());
+                return Ok(VfsSyncOutcome { total, changed: changed.clone(), stale: stale.clone() });
             }
         };
         let items: Vec<(String, String, Vec<f32>)> = chunk
@@ -495,62 +518,50 @@ pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
             }
         }
     }
-    Ok(docs.len())
+    Ok(VfsSyncOutcome {
+        total,
+        changed,
+        stale,
+    })
 }
 
+
+
+/// Sync VFS resource documents into the FTS5/vector index (best-effort embeddings).
+pub async fn sync_vfs_index(config: &Config) -> anyhow::Result<usize> {
+    let outcome = sync_vfs_index_details(config).await?;
+    // Embeddings are handled by the caller/sync bundle in the async path below.
+    Ok(outcome.total)
+}
+
+
 /// Sync VFS resource documents into the database index and refresh the
-/// daemon's in-memory document map and BM25 index.
+/// daemon's in-memory document map and BM25 index incrementally.
 pub async fn sync_vfs_bundle(state: Arc<AppState>) -> anyhow::Result<usize> {
-    let count = sync_vfs_index(&state.config).await?;
-    let docs = crate::indexer::index_vfs_resources(&state.config.vfs_root);
-    let resource_root = state.config.vfs_root.join("resources");
-    let keep: std::collections::HashSet<String> = docs.iter().map(|d| d.id.clone()).collect();
-    let (stale, changed) = {
-        let doc_map = state.documents.lock().await;
-        let stale: Vec<String> = doc_map
-            .values()
-            .filter(|d| {
-                std::path::Path::new(&d.path).starts_with(&resource_root) && !keep.contains(&d.id)
-            })
-            .map(|d| d.id.clone())
-            .collect();
-        let changed: Vec<crate::types::Document> = docs
-            .iter()
-            .filter(|doc| {
-                doc_map.get(&doc.id).map_or(true, |old| {
-                    old.path != doc.path
-                        || old.modified_at != doc.modified_at
-                        || old.content_type != doc.content_type
-                        || old.content != doc.content
-                })
-            })
-            .cloned()
-            .collect();
-        (stale, changed)
-    };
-    if !stale.is_empty() || !changed.is_empty() {
+    let outcome = sync_vfs_index_details(&state.config).await?;
+    if !outcome.stale.is_empty() || !outcome.changed.is_empty() {
         {
             let mut bm25 = state.bm25_index.lock().await;
-            for id in &stale {
+            for id in &outcome.stale {
                 bm25.remove_document(id);
             }
-            for doc in &changed {
+            for doc in &outcome.changed {
                 let tokens = crate::tokenizer::tokenize(&doc.content);
                 bm25.add_document(&doc.id, &tokens);
             }
         }
         {
             let mut doc_map = state.documents.lock().await;
-            for id in stale {
+            for id in outcome.stale {
                 doc_map.remove(&id);
             }
-            for doc in changed {
+            for doc in outcome.changed {
                 doc_map.insert(doc.id.clone(), doc);
             }
         }
     }
     state.bm25_ready.store(true, Ordering::Release);
-    Ok(count)
+    Ok(outcome.total)
 }
 
 /// Embed indexed documents into the vector cache (best-effort; degrades gracefully).

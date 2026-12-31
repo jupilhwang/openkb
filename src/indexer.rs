@@ -151,6 +151,71 @@ pub fn index_vfs_resources(vfs_root: &Path) -> Vec<Document> {
     docs
 }
 
+
+
+/// Metadata for a VFS resource file without reading file contents.
+#[derive(Clone, Debug)]
+pub struct VfsDocMeta {
+    pub id: String,
+    pub path: String,
+    pub modified_at: i64,
+    pub content_type: String,
+}
+
+/// Walk VFS resource files using only directory metadata (no content reads).
+pub fn scan_vfs_resource_metadata(vfs_root: &Path) -> Vec<VfsDocMeta> {
+    let resources = vfs_root.join("resources");
+    if !resources.is_dir() {
+        return Vec::new();
+    }
+    let idx = FileIndexer::new(resources);
+    let paths = idx.walk_directory();
+    let mut out = Vec::new();
+    for path in paths {
+        let modified_at = path
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        out.push(VfsDocMeta {
+            id: make_doc_id(&path, vfs_root),
+            path: path.to_string_lossy().into_owned(),
+            modified_at,
+            content_type: classify_content_type(&ext).to_string(),
+        });
+    }
+    out
+}
+
+/// Read and build a full Document for a metadata entry.
+pub fn load_vfs_resource_document(meta: &VfsDocMeta) -> Option<Document> {
+    let path = Path::new(&meta.path);
+    let content = std::fs::read_to_string(path).ok()?;
+    let indexed_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (freshness_bucket, retention_signal) = freshness_bucket(meta.modified_at, indexed_at);
+    Some(Document {
+        id: meta.id.clone(),
+        content,
+        path: meta.path.clone(),
+        modified_at: meta.modified_at,
+        indexed_at,
+        freshness_bucket,
+        retention_signal,
+        parent_id: None,
+        content_type: meta.content_type.clone(),
+    })
+}
+
 /// Generate a stable document ID from a file path relative to root.
 ///
 /// Uses base64 URL-safe encoding of the relative path, with trailing
